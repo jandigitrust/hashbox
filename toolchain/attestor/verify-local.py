@@ -210,7 +210,7 @@ def main() -> None:
     if guest_image != expected_image or guest_archive_sha != expected_image["archive_sha256"]:
         raise ValueError("guest Attestor OCI bytes differ from the builder artifact")
     confido = ROOT / ".local/attestation-tools/confido"
-    binary = confido / "client/target/release/confido-cli"
+    binary = confido / "cli/target/release/confido-cli"
     if not binary.is_file():
         raise ValueError("local Confido main verifier is not built")
     head = subprocess.check_output(["git", "-C", str(confido), "rev-parse", "HEAD"],

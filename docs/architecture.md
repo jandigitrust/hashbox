@@ -4,8 +4,9 @@ The checkout launcher `bin/hashbox` and virtual-environment launcher
 `.venv/bin/hashbox` enter the Python CLI in `src/hashbox/cli/`. The supported
 commands are read-only `regions` and `list`, `run`, bounded builder `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
-and owned group `cleanup`. `attestor check/upgrade/build` manages a separate
-pinned source artifact. `src/hashbox/providers/azure/demo.py` keeps the
+and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
+source artifact; `attestor status` refreshes one guest's collector readback.
+`src/hashbox/providers/azure/demo.py` keeps the
 fresh build order; `instances.py` manages later CVMs. `src/hashbox/operation/state.py` is the sole mutable run-record
 writer and commits checkpoints before Azure effects.
 
@@ -24,7 +25,7 @@ for prerequisites.
 | `resources.py` | Exact group ownership and bounded ARM deployments for staging, Gallery parent, definition and CVM. |
 | `builder.py` | OpenTofu builder, pinned SSH Guix build, Secure Boot signing, bounded retained-builder restart and retirement. |
 | `gallery.py` | Private Page Blob upload/readback and one conditional REST Gallery version publication. |
-| `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db and TPM proof, failure deallocation. |
+| `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db, TPM and managed Attestor OCI proof, failure deallocation. |
 | `instances.py` | Run-owned CVM inventory, extra-instance admission, exact resource deletion and CVM group deletion. |
 | `cli.py` | Bounded Azure CLI calls and instance power-code parsing. |
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |
@@ -59,7 +60,13 @@ instance deletion checks every exact resource ID and tag before removing it.
 Azure readback checks `ConfidentialVM`, `VMGuestStateOnly`, vTPM, Secure Boot
 and running power. The guest SSH key is matched to Azure serial output; the
 guest UEFI db is parsed for the expected X.509 DER SHA-256, with Secure Boot
-enabled and a TPM 2.0 device. `group delete` removes the owned CVM group;
+enabled and a TPM 2.0 device. Cloud-init writes the run ID to persistent guest
+state. The Shepherd `hashbox-attestor` service starts the embedded OCI image
+after cloud-init and prepares it again in tmpfs after every reboot. The CVM
+deployment checks one running `crun` container, the archive SHA-256, manifest
+digest and local readiness response, and records that boot's observation.
+`attestor status` repeats the Azure, Secure Boot and collector checks on demand.
+`group delete` removes the owned CVM group;
 `cleanup` removes only exact owned groups, never a borrowed builder. Owner
 cleanup refuses while a borrowing run is unfinished. Both refuse a CVM group containing
 unowned resources.
@@ -77,12 +84,16 @@ never silently changes the pin. `make image` creates and verifies the OCI
 archive before Guix consumes it. The Guix declaration embeds its archive and
 metadata, sets IMA boot arguments, mounts `securityfs` in the initrd, makes
 the IMA log readable and grants the operator account TPM device access. The
-runtime Docker stage checks shared libraries before embedding. An operator
-prepares the OCI bundle in guest tmpfs and launches it with rootless `crun`
-on guest loopback; tmpfs contents are lost on reboot.
+runtime Docker stage checks shared libraries before embedding. The managed
+collector runs with rootless `crun` on guest loopback and recreates its bundle
+in guest tmpfs after reboot. Application workload runtimes are a separate
+deployment choice. The TES launchpad applies a Docker runtime profile;
+Funnel's Docker-backed executor is one use case, and Service Info is another
+container delivered at launch. Kubernetes variants need their own profiles
+and guest proof. The base HashBox image does not select a workload runtime.
 `toolchain/attestor/verify-local.py` checks the live Azure and guest binding,
 collects two reports over pinned SSH, commits the first IMA/PCR snapshot as a
 local reference, and runs Confido `main` against the second challenge. This
-path passed a live verification in an earlier revision. The first snapshot is
+managed path passed a live boot, reboot and local Confido verification. The first snapshot is
 self-enrolled evidence, not an independently approved registry reference, and
 the Confido result does not establish TLS session binding.

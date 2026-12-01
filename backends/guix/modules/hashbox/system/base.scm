@@ -2,10 +2,12 @@
 (define-module (hashbox system base)
   #:use-module (gnu)
   #:use-module (gnu packages)
+  #:use-module (gnu packages bash)
   #:use-module (gnu packages linux)
   #:use-module (gnu services base)
   #:use-module (gnu services)
   #:use-module (gnu services networking)
+  #:use-module (gnu services shepherd)
   #:use-module (gnu services ssh)
   #:use-module (gnu system accounts)
   #:use-module (guix gexp)
@@ -79,10 +81,33 @@
                ("hashbox/prepare-attestor.py"
                 ,(local-file (string-append (getcwd) "/toolchain/attestor/prepare-guest-bundle.py")))
                ("hashbox/launch-attestor.sh"
-                ,(local-file (string-append (getcwd) "/toolchain/oci/launch-guest-container.sh")))))
+                ,(local-file (string-append (getcwd) "/toolchain/oci/launch-guest-container.sh")))
+               ("hashbox/start-attestor.sh"
+                ,(local-file (string-append (getcwd) "/toolchain/attestor/start-guest-service.sh")))))
             (simple-service
-             'hashbox-ima-reader activation-service-type
+             'hashbox-attestor shepherd-root-service-type
+             (list
+              (shepherd-service
+               (documentation "Run the embedded Attestor collector after cloud-init.")
+               (provision '(hashbox-attestor))
+               (requirement '(cloud-init-config user-processes))
+               (respawn? #t)
+               (start #~(make-forkexec-constructor
+                          (list #$(file-append bash "/bin/sh")
+                                "/etc/hashbox/start-attestor.sh")
+                          #:user "hashbox"
+                          #:group "users"
+                          #:environment-variables
+                          (list "HOME=/home/hashbox"
+                                "PATH=/run/current-system/profile/bin:/run/current-system/profile/sbin")
+                          #:log-file "/var/log/hashbox-attestor.log"))
+               (stop #~(make-kill-destructor)))))
+            (simple-service
+             'hashbox-guest-activation activation-service-type
              #~(begin
+                 (use-modules (guix build utils))
+                 (mkdir-p "/var/lib/hashbox")
+                 (chmod "/var/lib/hashbox" #o755)
                  ;; The kernel publishes IMA measurements as root:root 0440.
                  ;; The unprivileged Attestor needs read access to that log.
                  (chmod "/sys/kernel/security/integrity/ima/ascii_runtime_measurements_sha1"

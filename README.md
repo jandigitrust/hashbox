@@ -168,6 +168,7 @@ saved builder is usable, a new builder is created after the quota check.
 .venv/bin/hashbox instance delete RUN_ID INSTANCE_NAME
 .venv/bin/hashbox group delete RUN_ID
 .venv/bin/hashbox status RUN_ID
+.venv/bin/hashbox attestor status RUN_ID
 .venv/bin/hashbox cleanup RUN_ID
 ```
 
@@ -183,9 +184,11 @@ bodies go under `.local/demo-runs/` and are excluded from source archives. The
 run signs the VHD, verifies the staged
 Blob byte-for-byte, publishes an exact Gallery version with one conditional
 REST PUT, deploys the CVM, and finishes only after Azure configuration and the
-guest Secure Boot, UEFI db and TPM checks pass. The image build also includes
-the pinned Attestor OCI artifact and IMA configuration. A completed `run` by
-itself does not launch Attestor or claim attestation.
+guest Secure Boot, UEFI db and TPM checks pass. The image build includes the
+pinned Attestor OCI artifact and IMA configuration. Shepherd starts that
+collector on each guest boot; `run` also checks its running OCI identity,
+archive SHA-256, manifest digest and local readiness before completion.
+Readiness is not an attestation result.
 
 `list` shows locally recorded runs and counts their current Azure CVMs;
 `instance list RUN_ID` shows the count, names, power states and addresses in
@@ -195,6 +198,8 @@ zero. `instance create RUN_ID` proposes the next name, such as
 source and Gallery identities, current CVM quota and price, then creates and
 guest-verifies one CVM without rebuilding the image. Run these commands
 sequentially; creating more VMs increases cost.
+An older Gallery image without the managed Attestor service needs a fresh run
+before it can be used for new instances through this CLI.
 
 `instance delete` checks exact IDs and ownership tags before removing that
 VM, its disk and its network resources. `group delete` removes the whole owned
@@ -217,12 +222,13 @@ If your public IPv4 changed, set `HASHBOX_DEMO_SSH_SOURCE_CIDR` to the new
 `status` reads the saved run and current Azure resources. Keep Azure CLI access
 to the recorded subscription for deletion and cleanup.
 
-An earlier revision completed a live run with guest UEFI db verification; the
-current source revision needs its own live proof. See [PLAN.md](PLAN.md) for the workflow and
+The managed Attestor image path has completed a live build, guest boot and
+reboot check. The exact source archive and observations are in its owner-only
+run record; later source changes need their own proof. See [PLAN.md](PLAN.md) for the workflow and
 [docs/architecture.md](docs/architecture.md) for module ownership. The OCI
 hello service is a separate manual step; it has no demo CLI command.
 
-## Attestor source and update check
+## Attestor source, service and verification
 
 This checkout pins the unreleased Attestor `0.2.0` source by Git commit and
 checks its Git tree, Cargo manifest, lockfile and licence before an optional
@@ -232,6 +238,7 @@ and the build recipe in [services/attestor/Dockerfile](services/attestor/Dockerf
 
 ```sh
 .venv/bin/hashbox attestor check
+.venv/bin/hashbox attestor status RUN_ID
 .venv/bin/hashbox attestor build --fetch-only
 .venv/bin/hashbox attestor build
 ```
@@ -250,8 +257,24 @@ layer digests under ignored `.local/attestor/`. A normal fresh run does this
 on the Azure builder, then places the exact OCI archive and metadata in the
 Guix image. The guest declaration enables IMA, mounts `securityfs` in the
 initrd, makes its measurement log readable, and grants `hashbox` access to
-TPM devices. A live run has launched this OCI artifact and passed a local
-Confido check; each new image still needs its own guest proof.
+TPM devices. Cloud-init supplies the run ID; Shepherd prepares the OCI bundle
+in guest tmpfs and starts Attestor with `crun` after cloud-init. It does this
+again after reboot. The collector listens only on guest `127.0.0.1:18001`.
+
+`run` and `instance create` wait for the collector's local HEAD response,
+check one running `crun` container, hash the embedded OCI archive and match
+its metadata to the builder-verified manifest digest. They save the digest,
+container identity and guest boot ID in the owner-only run record. After a
+reboot, repeat that readback with `hashbox attestor status RUN_ID`; use
+`--name VM_NAME` for an additional instance. This command verifies the live
+Azure CVM and Secure Boot configuration before checking the guest. Plain
+`hashbox status` displays the saved Attestor readback and does not itself
+reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
+
+A live run has verified managed Attestor startup on first boot and after one
+Azure restart, followed by an evidence-only Confido `main` verification with
+a locally enrolled reference. New images and changed service code require
+their own guest proof.
 
 To verify a completed run, first build Confido `main` on the operator machine.
 This step needs Rust 1.98.0, Cargo, Git and a native C compiler; it does not
@@ -266,7 +289,7 @@ if [ ! -d .local/attestation-tools/confido/.git ]; then
 fi
 git -C .local/attestation-tools/confido pull --ff-only origin main
 cargo build --locked --release \
-  --manifest-path .local/attestation-tools/confido/client/Cargo.toml
+  --manifest-path .local/attestation-tools/confido/cli/Cargo.toml
 ```
 
 Use `hashbox status RUN_ID` for the VM name and IP. Connect with the private
@@ -278,26 +301,11 @@ ssh -i PRIVATE_KEY -o StrictHostKeyChecking=yes \
   hashbox@CVM_IP
 ```
 
-On the CVM, prepare and launch the image already embedded in the Guix system:
+Back on the operator machine, refresh the guest readback after a reboot, then
+run the separate Confido verifier:
 
 ```sh
-bundle=/dev/shm/attestor-RUN_ID
-python3 /etc/hashbox/prepare-attestor.py --run-id RUN_ID --output "$bundle"
-mkdir -m 700 "$bundle/runtime-state"
-sh /etc/hashbox/launch-attestor.sh "$bundle/bundle" \
-  /run/current-system/profile/bin/crun "$bundle/runtime-state" attestor-RUN_ID
-crun --cgroup-manager=disabled --root "$bundle/runtime-state" state attestor-RUN_ID
-```
-
-The bundle uses guest tmpfs because the minimal Guix root partition does not
-have room to unpack the OCI root filesystem. It disappears on reboot; prepare
-and launch it again after a reboot. The launcher writes runtime output to
-`$bundle/runtime-state/attestor-RUN_ID.log`. The service listens only on guest
-`127.0.0.1:18001`.
-
-Back on the operator machine, run:
-
-```sh
+.venv/bin/hashbox attestor status RUN_ID
 python3 toolchain/attestor/verify-local.py RUN_ID --product Milan
 ```
 
