@@ -1,8 +1,10 @@
 # HashBox Preview: Minimal Secure Boot CVM Path
 
-Status: the managed Attestor image path has completed a live Azure build,
-Gallery publication, CVM boot and restart. Its exact source and evidence are
-owner-only; every new run verifies its own artifacts and guest.
+Status: an earlier managed Attestor image completed a live Azure build,
+Gallery publication, CVM boot and restart. The updated Attestor pin and guest
+configuration need a fresh image and guest boot/reboot proof. Earlier source
+and evidence remain owner-only; every new run verifies its own artifacts and
+guest.
 
 ## Goal and scope
 
@@ -23,8 +25,11 @@ build and launch are not part of the CLI.
 
 Attestor `0.2.0` source is pinned by exact commit. The CLI checks upstream and
 can select a newer descendant. A fresh run builds its OCI archive from that
-source on the native Azure builder and embeds it in the Guix image. The
-Attestor update check is advisory before new builds and CVM deployments; it
+source using Attestor's own OCI recipe on the native Azure builder and embeds
+it in the Guix image. The guest passes `/dev/tpm0` and the IMA log, with a
+private tmpfs certificate directory supporting locks and hard links;
+`/dev/sev-guest` is not required. The Attestor update check is advisory before
+new builds and CVM deployments; it
 does not change an existing Gallery version. Shepherd starts the embedded
 collector on every guest boot; the CLI saves its OCI digest and readiness
 readback for each newly created CVM. Evidence appraisal is outside HashBox.

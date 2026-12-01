@@ -77,20 +77,27 @@ guest loopback. A pinned SSH tunnel can reach the service. OCI has no CLI route
 or reboot restart policy in this demo.
 
 `ATTESTOR_LOCK.json` pins Attestor's Git commit and source-file digests;
-`services/attestor/Dockerfile` builds an OCI artifact from that source on the
-native `linux/amd64` Azure builder. The CLI checks upstream before a fresh
-run, builder resume, standalone Attestor build and extra CVM deployment, but
-never silently changes the pin. `make image` creates and verifies the OCI
+the pinned source's `deploy/oci/Dockerfile` and `.dockerignore` build its OCI
+artifact on the native `linux/amd64` Azure builder. Attestor owns that recipe,
+system OpenSSL dependencies and dependency attribution. The CLI checks upstream
+before a fresh run, builder resume, standalone Attestor build and extra CVM
+deployment, but never silently changes the pin. `make image` creates and verifies the OCI
 archive before Guix consumes it. The Guix declaration embeds its archive and
 metadata, sets IMA boot arguments, mounts `securityfs` in the initrd, makes
 the IMA log readable and grants the operator account TPM device access. The
-runtime Docker stage checks shared libraries before embedding. The managed
+upstream runtime stage checks shared libraries before embedding. The managed
 collector runs with rootless `crun` on guest loopback and recreates its bundle
-in guest tmpfs after reboot. Application workload runtimes are a separate
-deployment choice. The TES launchpad applies a Docker runtime profile;
+in guest tmpfs after reboot. Its sole passed-through device is `/dev/tpm0`;
+no SEV guest device is required. The private tmpfs certificate directory
+supports directory locking and hard-link publication. Direct `crun` execution
+does not use Docker's default AppArmor profile. Application workload runtimes
+are a separate deployment choice. The TES launchpad applies a Docker runtime
+profile;
 Funnel's Docker-backed executor is one use case, and Service Info is another
 container delivered at launch. Kubernetes variants need their own profiles
 and guest proof. The base HashBox image does not select a workload runtime.
-The managed path passed a live boot and reboot readback. HashBox records the
-collector's exact OCI identity and readiness, not a verifier verdict. Evidence
-appraisal and application TLS peer binding belong outside this repository.
+An earlier managed image passed a live boot and reboot readback; this source
+pin and guest configuration require a new image and their own readback.
+HashBox records the collector's exact OCI identity and readiness, not a verifier
+verdict. Evidence appraisal and application TLS peer binding belong outside
+this repository.

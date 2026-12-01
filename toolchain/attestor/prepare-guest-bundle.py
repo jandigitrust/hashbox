@@ -91,7 +91,7 @@ def main() -> None:
     ima = Path("/sys/kernel/security/ima/ascii_runtime_measurements")
     if not ima.is_file() or not os.access(ima, os.R_OK):
         raise ValueError("IMA measurements are unavailable to the collector")
-    if not os.access("/dev/tpm0", os.R_OK | os.W_OK):
+    if not Path("/dev/tpm0").is_char_device() or not os.access("/dev/tpm0", os.R_OK | os.W_OK):
         raise ValueError("operator lacks vTPM device access")
 
     layout = args.output / "layout"
@@ -137,14 +137,12 @@ def main() -> None:
     (bundle / "rootfs/sys/kernel/security").mkdir(parents=True, exist_ok=True)
     mounts = [(str(certs), "/certs", ["rbind", "rw"]),
               ("/sys/kernel/security", "/sys/kernel/security", ["rbind", "ro"])]
-    for device in ("/dev/tpm0", "/dev/tpmrm0", "/dev/sev-guest"):
-        if Path(device).exists():
-            if not os.access(device, os.R_OK | os.W_OK):
-                raise ValueError(f"operator lacks {device} access")
-            target = bundle / "rootfs" / device.lstrip("/")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.touch(exist_ok=True)
-            mounts.append((device, device, ["bind", "rw"]))
+    # The Azure collector reads its SNP/HCL report and quotes through this vTPM.
+    # A SEV guest device is not part of this profile's runtime requirements.
+    target = bundle / "rootfs/dev/tpm0"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch(exist_ok=True)
+    mounts.append(("/dev/tpm0", "/dev/tpm0", ["bind", "rw"]))
     runtime["mounts"].extend({"source": source, "destination": target,
                               "type": "bind", "options": options}
                              for source, target, options in mounts)

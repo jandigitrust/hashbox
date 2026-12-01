@@ -110,13 +110,13 @@
                  (chmod "/var/lib/hashbox" #o755)
                  ;; The kernel publishes IMA measurements as root:root 0440.
                  ;; The unprivileged Attestor needs read access to that log.
-                 (chmod "/sys/kernel/security/integrity/ima/ascii_runtime_measurements_sha1"
+                 (chmod "/sys/kernel/security/ima/ascii_runtime_measurements"
                         #o444)))
             (service dhcpcd-service-type)
             (udev-rules-service
              'hashbox-attestation
              (udev-rule "60-hashbox-attestation.rules"
-                        "KERNEL==\"tpm[0-9]*\", OWNER=\"hashbox\", MODE=\"0600\"\nKERNEL==\"tpmrm[0-9]*\", OWNER=\"hashbox\", MODE=\"0600\"\nKERNEL==\"sev-guest\", OWNER=\"hashbox\", MODE=\"0600\"\n"))
+                        "KERNEL==\"tpm[0-9]*\", OWNER=\"hashbox\", MODE=\"0600\"\nKERNEL==\"tpmrm[0-9]*\", OWNER=\"hashbox\", MODE=\"0600\"\n"))
             (service openssh-service-type
                      (openssh-configuration
                       (permit-root-login #f)

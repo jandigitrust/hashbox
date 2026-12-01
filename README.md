@@ -222,9 +222,10 @@ If your public IPv4 changed, set `HASHBOX_DEMO_SSH_SOURCE_CIDR` to the new
 `status` reads the saved run and current Azure resources. Keep Azure CLI access
 to the recorded subscription for deletion and cleanup.
 
-The managed Attestor image path has completed a live build, guest boot and
-reboot check. The exact source archive and observations are in its owner-only
-run record; later source changes need their own proof. See [PLAN.md](PLAN.md) for the workflow and
+An earlier managed Attestor image completed a live build, guest boot and
+reboot check. The updated Attestor pin and guest configuration need a fresh
+Guix image and CVM boot/reboot check. The earlier source archive and observations
+remain in their owner-only run record. See [PLAN.md](PLAN.md) for the workflow and
 [docs/architecture.md](docs/architecture.md) for module ownership. The OCI
 hello service is a separate manual step; it has no demo CLI command.
 
@@ -233,8 +234,11 @@ hello service is a separate manual step; it has no demo CLI command.
 This checkout pins the unreleased Attestor `0.2.0` source by Git commit and
 checks its Git tree, Cargo manifest, lockfile and licence before an optional
 OCI build. No prebuilt Attestor package or mutable Git branch is used as the
-build input. Inspect the selected source in [ATTESTOR_LOCK.json](ATTESTOR_LOCK.json)
-and the build recipe in [services/attestor/Dockerfile](services/attestor/Dockerfile).
+build input. Inspect the selected source in [ATTESTOR_LOCK.json](ATTESTOR_LOCK.json).
+The build uses `deploy/oci/Dockerfile` and `.dockerignore` from that verified
+Attestor checkout, following its [OCI contract](https://github.com/jandigitrust/attestor/tree/main/deploy/oci).
+HashBox does not maintain a separate collector Dockerfile. The upstream recipe
+supplies system OpenSSL, TPM libraries and dependency attribution in the image.
 
 ```sh
 .venv/bin/hashbox attestor check
@@ -250,6 +254,8 @@ new commit and offers
 `hashbox attestor upgrade`; that explicit command advances the source lock to
 a verified descendant. Rebuild the OCI artifact after an upgrade. An
 unavailable GitHub check leaves the existing pin selected and prints a warning.
+An upgrade does not replace the source archive captured by a saved run; use
+a fresh run to build an image with the new collector.
 
 `build` needs native `linux/amd64` Docker because this demo does not use QEMU.
 It saves a no-replace OCI archive and its source, archive, manifest, config and
@@ -260,6 +266,14 @@ initrd, makes its measurement log readable, and grants `hashbox` access to
 TPM devices. Cloud-init supplies the run ID; Shepherd prepares the OCI bundle
 in guest tmpfs and starts Attestor with `crun` after cloud-init. It does this
 again after reboot. The collector listens only on guest `127.0.0.1:18001`.
+The bundle passes only `/dev/tpm0`; the Azure SNP/HCL report is read through
+the vTPM, so `/dev/sev-guest` may be absent. Activation grants read access to
+the exact IMA path used by the collector. Each preparation creates a private
+certificate directory in guest tmpfs, which supports the directory lock and
+hard links required by Attestor initialization. Its certificate identity is
+recreated after a guest reboot or service restart.
+The Guix launcher uses `crun` directly and does not apply Docker's default
+AppArmor profile or require Docker-specific AppArmor options.
 
 `run` and `instance create` wait for the collector's local HEAD response,
 check one running `crun` container, hash the embedded OCI archive and match
@@ -271,8 +285,8 @@ Azure CVM and Secure Boot configuration before checking the guest. Plain
 `hashbox status` displays the saved Attestor readback and does not itself
 reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
 
-A live run verified managed Attestor startup on first boot and after one Azure
-restart. New images and changed service code require their own guest proof.
+A prior run verified managed Attestor startup on first boot and after one Azure
+restart. The updated source pin and guest setup require their own guest proof.
 The collector exposes challenge-bound evidence on guest loopback. HashBox
 checks deployment identity and readiness. Its CLI does not request reports,
 approve references, appraise evidence or authenticate an application's TLS
