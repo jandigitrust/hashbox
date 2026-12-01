@@ -298,10 +298,12 @@ The final successful guest proof and run completion share one state checkpoint.
 A prior run verified managed Attestor startup on first boot and after one Azure
 restart. The updated source pin and guest setup require their own guest proof.
 The collector exposes challenge-bound evidence on guest loopback. HashBox
-checks deployment identity and readiness. Its CLI does not request reports,
-approve references, appraise evidence or authenticate an application's TLS
-peer. Those responsibilities belong to an independent verifier and the
-consuming application.
+checks deployment identity and readiness. `hashbox measurements export RUN_ID
+--output /private/measurements.json` additionally collects a fresh, unappraised
+observation for transfer to Sanctio and a publisher's reference registry.
+See the [workflow and exchange contract](docs/measurements.md).
+Reference approval, evidence appraisal and application TLS peer authentication
+belong to the publisher, independent verifier and consuming application.
 
 ## License
 

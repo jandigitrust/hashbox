@@ -6,6 +6,9 @@ commands are read-only `regions` and `list`, `run`, bounded builder `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
 and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
 source artifact; `attestor status` refreshes one guest's collector readback.
+`measurements export` repeats those checks and exports a challenge-bound,
+unappraised observation through pinned SSH. Its versioned exchange format and
+approval boundary are defined in [measurements](measurements.md).
 `src/hashbox/providers/azure/demo.py` keeps the
 fresh build order; `instances.py` manages later CVMs. `src/hashbox/operation/state.py` is the sole mutable run-record
 writer and commits checkpoints before Azure effects.
@@ -26,6 +29,7 @@ for prerequisites.
 | `builder.py` | OpenTofu builder, pinned SSH Guix build, Secure Boot signing, bounded retained-builder restart and retirement. |
 | `gallery.py` | Private Page Blob upload/readback and one conditional REST Gallery version publication. |
 | `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db, TPM and managed Attestor OCI proof, failure deallocation. |
+| `measurements.py` | Bounded fresh report collection and private export with a restricted deployment receipt. |
 | `instances.py` | Run-owned CVM inventory, extra-instance admission, exact resource deletion and CVM group deletion. |
 | `cli.py` | Bounded Azure CLI calls and instance power-code parsing. |
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |

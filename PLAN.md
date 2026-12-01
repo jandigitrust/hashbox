@@ -59,6 +59,7 @@ Launch VM in the journey.
 .venv/bin/hashbox attestor check
 .venv/bin/hashbox attestor upgrade
 .venv/bin/hashbox attestor status RUN_ID [--name INSTANCE_NAME]
+.venv/bin/hashbox measurements export RUN_ID --output FILE [--name INSTANCE_NAME]
 .venv/bin/hashbox attestor build [--fetch-only]
 ```
 
