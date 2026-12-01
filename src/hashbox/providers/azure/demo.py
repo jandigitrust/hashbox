@@ -291,7 +291,6 @@ def status(root: Path, run_id: str) -> dict:
         "cvm_azure_readback": record.get("cvm_azure_readback"),
         "cvm_guest_readback": record.get("cvm_guest_readback"),
         "attestor_guest_readback": record.get("attestor_guest_readback"),
-        "attestation": record.get("attestation"),
         "blocker": record.get("blocker"),
         "cvm_id": record["resources"].get("cvm_id"),
         "cvm_public_ip": record["resources"].get("cvm_public_ip"),

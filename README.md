@@ -228,7 +228,7 @@ run record; later source changes need their own proof. See [PLAN.md](PLAN.md) fo
 [docs/architecture.md](docs/architecture.md) for module ownership. The OCI
 hello service is a separate manual step; it has no demo CLI command.
 
-## Attestor source, service and verification
+## Attestor source and service
 
 This checkout pins the unreleased Attestor `0.2.0` source by Git commit and
 checks its Git tree, Cargo manifest, lockfile and licence before an optional
@@ -271,60 +271,13 @@ Azure CVM and Secure Boot configuration before checking the guest. Plain
 `hashbox status` displays the saved Attestor readback and does not itself
 reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
 
-A live run has verified managed Attestor startup on first boot and after one
-Azure restart, followed by an evidence-only Confido `main` verification with
-a locally enrolled reference. New images and changed service code require
-their own guest proof.
-
-To verify a completed run, first build Confido `main` on the operator machine.
-This step needs Rust 1.98.0, Cargo, Git and a native C compiler; it does not
-build Attestor locally. Update an existing Confido checkout to current `main`
-before rebuilding it:
-
-```sh
-mkdir -p .local/attestation-tools
-if [ ! -d .local/attestation-tools/confido/.git ]; then
-  git clone --branch main https://github.com/jandigitrust/confido.git \
-    .local/attestation-tools/confido
-fi
-git -C .local/attestation-tools/confido pull --ff-only origin main
-cargo build --locked --release \
-  --manifest-path .local/attestation-tools/confido/cli/Cargo.toml
-```
-
-Use `hashbox status RUN_ID` for the VM name and IP. Connect with the private
-key matching the profile's `.pub` file and the host key pinned during `run`:
-
-```sh
-ssh -i PRIVATE_KEY -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=.local/demo-runs/RUN_ID/VM_NAME.known_hosts \
-  hashbox@CVM_IP
-```
-
-Back on the operator machine, refresh the guest readback after a reboot, then
-run the separate Confido verifier:
-
-```sh
-.venv/bin/hashbox attestor status RUN_ID
-python3 toolchain/attestor/verify-local.py RUN_ID --product Milan
-```
-
-`Milan` matches the sample [DCasv5 CVM family](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/dcasv5-series);
-select the documented processor family of a different CVM size. The verifier
-checks the exact Azure VM and image binding, Secure Boot, UEFI db certificate
-and embedded OCI digest. It
-collects two fresh nonce-bound reports through pinned SSH. The first report
-creates an owner-only `reference.json` containing the full ordered IMA log and
-SHA-256 PCR 10, then pins its local Git commit and file SHA-256 in a policy.
-Confido `main` verifies the second report against that policy and reference.
-The run evidence keeps both responses, the policy, reference and result under
-ignored `.local/demo-runs/RUN_ID/`. This is local self-enrollment for a demo,
-not an independently approved reference or TLS session binding. For an
-independent reference, review this image's build and measured boot, approve
-the exact reference bytes and scope, publish a signed
-[reference registry](https://github.com/teraveri/reference-value-registry)
-entry, and pin its issuer, commit and SHA-256 in the verifier policy. A
-reference from another image or kernel cannot be substituted.
+A live run verified managed Attestor startup on first boot and after one Azure
+restart. New images and changed service code require their own guest proof.
+The collector exposes challenge-bound evidence on guest loopback. HashBox
+checks deployment identity and readiness; it does not collect reports, approve
+references, appraise evidence or authenticate an application's TLS peer.
+Those responsibilities belong to an independent verifier and the consuming
+application.
 
 ## License
 

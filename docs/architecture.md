@@ -91,9 +91,6 @@ deployment choice. The TES launchpad applies a Docker runtime profile;
 Funnel's Docker-backed executor is one use case, and Service Info is another
 container delivered at launch. Kubernetes variants need their own profiles
 and guest proof. The base HashBox image does not select a workload runtime.
-`toolchain/attestor/verify-local.py` checks the live Azure and guest binding,
-collects two reports over pinned SSH, commits the first IMA/PCR snapshot as a
-local reference, and runs Confido `main` against the second challenge. This
-managed path passed a live boot, reboot and local Confido verification. The first snapshot is
-self-enrolled evidence, not an independently approved registry reference, and
-the Confido result does not establish TLS session binding.
+The managed path passed a live boot and reboot readback. HashBox records the
+collector's exact OCI identity and readiness, not a verifier verdict. Evidence
+appraisal and application TLS peer binding belong outside this repository.
