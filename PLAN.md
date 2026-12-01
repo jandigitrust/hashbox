@@ -153,6 +153,7 @@ CLI; `toolchain/oci/` supplies the guest bundle and `crun` launcher. OCI CLI
 automation is a separate task. The Guix declaration enables IMA, makes its
 log readable and grants the guest operator TPM access. The builder embeds an
 Attestor OCI image whose runtime libraries are checked during build. Shepherd
-launches it from guest tmpfs after cloud-init and again after reboot. Report
-collection, reference approval, appraisal and TLS peer binding belong to an
-independent verifier and consuming application.
+launches it from guest tmpfs after cloud-init and again after reboot. Attestor
+collects challenge-bound evidence when called. Reference approval and
+appraisal belong to an independent verifier; TLS peer binding belongs to the
+consuming application.

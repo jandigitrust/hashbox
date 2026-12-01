@@ -274,10 +274,10 @@ reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
 A live run verified managed Attestor startup on first boot and after one Azure
 restart. New images and changed service code require their own guest proof.
 The collector exposes challenge-bound evidence on guest loopback. HashBox
-checks deployment identity and readiness; it does not collect reports, approve
-references, appraise evidence or authenticate an application's TLS peer.
-Those responsibilities belong to an independent verifier and the consuming
-application.
+checks deployment identity and readiness. Its CLI does not request reports,
+approve references, appraise evidence or authenticate an application's TLS
+peer. Those responsibilities belong to an independent verifier and the
+consuming application.
 
 ## License
 
