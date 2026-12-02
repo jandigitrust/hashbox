@@ -301,9 +301,14 @@ The collector exposes challenge-bound evidence on guest loopback. HashBox
 checks deployment identity and readiness. `hashbox measurements export RUN_ID
 --output /private/measurements.json` additionally collects a fresh, unappraised
 observation for transfer to Sanctio and a publisher's reference registry.
-See the [workflow and exchange contract](docs/measurements.md).
+Sanctio authenticates the observation, explicitly approves/signs a CoRIM and
+publishes it to Tabula. Tabula provides activation and CoSERV reference
+retrieval. See the [commands and exchange contract](docs/measurements.md).
 Reference approval, evidence appraisal and application TLS peer authentication
 belong to the publisher, independent verifier and consuming application.
+
+Run `make check-measurements` after CLI setup to check export boundaries without
+Azure access or TPM hardware.
 
 ## License
 

@@ -9,6 +9,13 @@ source artifact; `attestor status` refreshes one guest's collector readback.
 `measurements export` repeats those checks and exports a challenge-bound,
 unappraised observation through pinned SSH. Its versioned exchange format and
 approval boundary are defined in [measurements](measurements.md).
+
+The export file is consumed by Sanctio's `prepare` and `approve` commands.
+Sanctio submits the signed CoRIM to Tabula's Provisioning API; activation is a
+separate operation. Reference clients retrieve active material from Tabula over
+CoSERV. The guest Attestor endpoint remains `POST /tee-report` on loopback;
+registry APIs and credentials are configured on the publisher/consumer side.
+
 `src/hashbox/providers/azure/demo.py` keeps the
 fresh build order; `instances.py` manages later CVMs. `src/hashbox/operation/state.py` is the sole mutable run-record
 writer and commits checkpoints before Azure effects.
