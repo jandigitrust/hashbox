@@ -135,7 +135,6 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         _retire_builder(root, azure, record, delete_builder=delete_builder)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
-        state.advance(root, record, "complete")
         _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
              f"{record['resources']['cvm_public_ip']}")
         _log(f"Gallery version: {record['resources']['gallery_version_id']}")
@@ -185,6 +184,18 @@ def _resume_locked(root: Path, run_id: str) -> str:
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     _require(digest == record["artifacts"]["source_archive_sha256"],
              "saved source archive differs from the builder source identity")
+    with tarfile.open(archive, "r:gz") as source:
+        try:
+            service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+        except KeyError:
+            service = None
+        _require(service is not None,
+                 "saved source predates the managed Attestor service; start a fresh run")
+        service_sha = hashlib.sha256(service.read()).hexdigest()
+    saved_service = record["artifacts"].get("attestor_service_source_sha256")
+    _require(saved_service in (None, service_sha), "saved managed service digest differs")
+    record["artifacts"]["attestor_service_source_sha256"] = service_sha
+    state.save(root, record)
     azure = AzureCLI(profile.subscription_id)
     account = azure.json("account", "show", timeout=60)
     _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
@@ -255,7 +266,6 @@ def _resume_locked(root: Path, run_id: str) -> str:
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
-        state.advance(root, record, "complete")
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
         _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
         return run_id

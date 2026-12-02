@@ -212,7 +212,6 @@ def create_instance(root: Path, run_id: str, name: str | None = None) -> str:
         _log(f"To remove it: hashbox instance delete {run_id} {name}")
         try:
             _deploy_cvm(root, profile, azure, record, vm_name=name, deployment_label=deployment_label)
-            state.advance(root, record, "complete")
             _log(f"Instance {name} verified at {record['instances'][name]['public_ip']}")
             return name
         except (Exception, KeyboardInterrupt) as error:

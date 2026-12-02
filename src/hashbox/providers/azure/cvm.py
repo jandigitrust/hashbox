@@ -275,11 +275,12 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
         record["cvm_guest_readback"] = guest_readback
     state.advance(root, record, "guest-secure-boot-verified")
 
-    _check_attestor(root, record, vm, guest, observation)
+    _check_attestor(root, record, vm, guest, observation, complete_deployment=True)
 
 
 def _check_attestor(root: Path, record: dict, vm: str, guest: RemoteSSH,
-                    secure_boot_observation: dict | None = None) -> dict:
+                    secure_boot_observation: dict | None = None, *,
+                    complete_deployment: bool = False) -> dict:
     """Wait for one managed collector and bind its live OCI bytes to this run."""
     attestor_image = record["artifacts"]["attestor_oci"]
     _log("Waiting for the managed Attestor OCI service in the CVM...")
@@ -313,7 +314,10 @@ def _check_attestor(root: Path, record: dict, vm: str, guest: RemoteSSH,
     instance.update(status="verified", attestor_guest_readback=attestor_readback)
     if vm == record["resources"].get("cvm_name"):
         record["attestor_guest_readback"] = attestor_readback
-    state.save(root, record)
+    if complete_deployment:
+        state.advance(root, record, "complete")
+    else:
+        state.save(root, record)
     return attestor_readback
 
 
