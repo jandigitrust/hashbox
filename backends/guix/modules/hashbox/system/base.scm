@@ -83,7 +83,9 @@
                ("hashbox/launch-attestor.sh"
                 ,(local-file (string-append (getcwd) "/toolchain/oci/launch-guest-container.sh")))
                ("hashbox/start-attestor.sh"
-                ,(local-file (string-append (getcwd) "/toolchain/attestor/start-guest-service.sh")))))
+                ,(local-file (string-append (getcwd) "/toolchain/attestor/start-guest-service.sh")))
+               ("hashbox/supervise-attestor.py"
+                ,(local-file (string-append (getcwd) "/toolchain/attestor/supervise-guest-service.py")))))
             (simple-service
              'hashbox-attestor shepherd-root-service-type
              (list

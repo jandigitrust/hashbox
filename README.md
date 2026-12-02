@@ -217,6 +217,10 @@ limited to saved builder phases. It checks ownership before starting a
 deallocated builder, verifies the saved source, and restarts an interrupted
 Guix build only when no build or VHD is present. It never repeats an uncertain
 Gallery PUT.
+Resume rejects source archives from before the managed Attestor service before
+starting the builder or changing Azure resources. If the service marker is
+missing but its script exists in the original verified archive, resume restores
+the digest from those exact archived bytes.
 If your public IPv4 changed, set `HASHBOX_DEMO_SSH_SOURCE_CIDR` to the new
 `/32` before resuming; the resume path refreshes the owned builder SSH rule.
 `status` reads the saved run and current Azure resources. Keep Azure CLI access
@@ -284,6 +288,12 @@ reboot, repeat that readback with `hashbox attestor status RUN_ID`; use
 Azure CVM and Secure Boot configuration before checking the guest. Plain
 `hashbox status` displays the saved Attestor readback and does not itself
 reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
+The service execs a Python supervisor under Shepherd's PID and process group.
+A per-run lock prevents concurrent supervisors. After an unexpected supervisor
+exit, startup tears down that run's stale collector before launching another.
+Failed teardown retains runtime state and prevents a replacement from starting;
+after resolving the runtime failure, restart the Shepherd service to retry.
+The final successful guest proof and run completion share one state checkpoint.
 
 A prior run verified managed Attestor startup on first boot and after one Azure
 restart. The updated source pin and guest setup require their own guest proof.
