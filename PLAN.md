@@ -1,9 +1,10 @@
 # HashBox Preview: Minimal Secure Boot CVM Path
 
-Status: a previous revision's live image passed the guest UEFI db check and a separately
-launched Attestor OCI container has passed local Confido verification with a
-self-enrolled reference. The current source revision still needs its own live
-proof; each new run verifies its own artifacts and guest.
+Status: an earlier managed Attestor image completed a live Azure build,
+Gallery publication, CVM boot and restart. The updated Attestor pin and guest
+configuration need a fresh image and guest boot/reboot proof. Earlier source
+and evidence remain owner-only; every new run verifies its own artifacts and
+guest.
 
 ## Goal and scope
 
@@ -24,16 +25,20 @@ build and launch are not part of the CLI.
 
 Attestor `0.2.0` source is pinned by exact commit. The CLI checks upstream and
 can select a newer descendant. A fresh run builds its OCI archive from that
-source on the native Azure builder and embeds it in the Guix image. The
-Attestor update check is advisory before new builds and CVM deployments; it
-does not change an existing Gallery version. Confido runs on the operator's
-machine against a separately selected local `main` checkout.
+source using Attestor's own OCI recipe on the native Azure builder and embeds
+it in the Guix image. The guest passes `/dev/tpm0` and the IMA log, with a
+private tmpfs certificate directory supporting locks and hard links;
+`/dev/sev-guest` is not required. The Attestor update check is advisory before
+new builds and CVM deployments; it
+does not change an existing Gallery version. Shepherd starts the embedded
+collector on every guest boot; the CLI saves its OCI digest and readiness
+readback for each newly created CVM. Evidence appraisal is outside HashBox.
 
 Keep the pinned Guix image inputs, post-build disposable Secure Boot signing
 key, private Blob byte readback, exact resource group ownership, cost display
 and explicit cleanup. Do not add a test suite, QEMU, guard, Trusted Launch
-probe or generic workflow engine. Claim attestation only after a fresh guest
-report passes the local Confido verifier. The Gallery definition's
+probe or generic workflow engine. The CLI does not appraise evidence or claim
+attestation. The Gallery definition's
 `TrustedLaunchAndConfidentialVmSupported` metadata remains because Azure uses
 it for the custom UEFI DB and CVM-compatible image; there is no Trusted
 Launch VM in the journey.
@@ -53,6 +58,7 @@ Launch VM in the journey.
 .venv/bin/hashbox cleanup RUN_ID
 .venv/bin/hashbox attestor check
 .venv/bin/hashbox attestor upgrade
+.venv/bin/hashbox attestor status RUN_ID [--name INSTANCE_NAME]
 .venv/bin/hashbox attestor build [--fetch-only]
 ```
 
@@ -129,6 +135,9 @@ Owner-only run records and request bodies remain under `.local/`.
    `ConfidentialVM`, `VMGuestStateOnly`, Secure Boot, vTPM and running power.
    Pin the guest SSH key against Azure serial output and parse its UEFI db
    for the exact DER certificate SHA-256. Confirm Secure Boot and TPM 2.0.
+   Wait for the managed Attestor container, verify its embedded archive and
+   manifest digest against the builder record, then save its guest boot ID
+   and readiness response. A HEAD response is not attestation.
 8. Leave the image and CVM groups for explicit cleanup; a retained builder's
    disk and public IP also remain billable. Additional CVMs can be
    deployed from the same exact version in that CVM group. On failure, preserve
@@ -137,21 +146,19 @@ Owner-only run records and request bodies remain under `.local/`.
 
 ## Acceptance boundary
 
-The fresh-run path has completed a live build, Gallery publication and guest
-UEFI db check. A separate live step launched the embedded Attestor and verified
-a second fresh challenge with Confido against a first-snapshot reference of
-150 ordered IMA measurements and quoted SHA-256 PCR 10. Every new run must
-establish Azure admission and verify its own signed VHD, Gallery version, CVM
-configuration and guest before completion.
+The managed service path completed a live build, Gallery publication, guest
+UEFI db check and one Azure restart. The collector returned the same exact OCI
+digest and readiness response on both boots.
+Every new run must establish Azure admission and verify its own signed VHD,
+Gallery version, CVM configuration and guest before completion.
 The additional-instance create and delete commands have local and read-only
 Azure checks but no new live multi-instance proof yet.
 The selected OCI hello source and Compose files are separate from the demo
 CLI; `toolchain/oci/` supplies the guest bundle and `crun` launcher. OCI CLI
 automation is a separate task. The Guix declaration enables IMA, makes its
 log readable and grants the guest operator TPM access. The builder embeds an
-Attestor OCI image whose runtime libraries are checked during build. The
-operator launches it from guest tmpfs, collects evidence over pinned SSH and
-runs Confido locally. The exact first-snapshot reference and its local commit
-are owner-only evidence; independent baseline approval and signed registry
-publication remain separate work. The evidence-only result does not
-authenticate a TLS application session.
+Attestor OCI image whose runtime libraries are checked during build. Shepherd
+launches it from guest tmpfs after cloud-init and again after reboot. Attestor
+collects challenge-bound evidence when called. Reference approval and
+appraisal belong to an independent verifier; TLS peer binding belongs to the
+consuming application.

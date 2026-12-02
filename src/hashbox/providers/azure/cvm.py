@@ -13,7 +13,7 @@ import time
 
 from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
-from hashbox.project.config import AzureProfile
+from hashbox.project.config import AzureProfile, load_azure_profile
 from .cli import AzureCLI, power_codes
 from .errors import DemoError, _log, _require
 from .resources import _deployment, _group_readback
@@ -96,9 +96,65 @@ print(json.dumps({'secure_boot_enabled': True, 'uefi_db_certificate_sha256': exp
                   'tpm_version_major': tpm_major}, sort_keys=True))
 """
 
+ATTESTOR_READY_SCRIPT = """\
+import http.client
+connection = http.client.HTTPConnection('127.0.0.1', 18001, timeout=5)
+connection.request('HEAD', '/tee-report')
+assert connection.getresponse().status == 204, 'Attestor readiness response differs from 204'
+connection.close()
+"""
+
+ATTESTOR_GUEST_PROOF_SCRIPT = """\
+import glob, hashlib, http.client, json, pathlib, subprocess, sys
+
+run_id, expected_json = sys.argv[1:]
+expected = json.loads(expected_json)
+assert pathlib.Path('/var/lib/hashbox/run-id').read_text().strip() == run_id, 'guest run identity differs'
+metadata = json.loads(pathlib.Path('/etc/hashbox/attestor.oci.json').read_text())
+assert metadata == expected, 'embedded Attestor OCI metadata differs from builder readback'
+digest = hashlib.sha256()
+with pathlib.Path('/etc/hashbox/attestor.oci.tar').open('rb') as archive:
+    for block in iter(lambda: archive.read(1024 * 1024), b''):
+        digest.update(block)
+assert digest.hexdigest() == expected['archive_sha256'], 'embedded Attestor OCI archive differs'
+container_id = 'attestor-' + run_id
+active = []
+for root in glob.glob('/dev/shm/hashbox-attestor-' + run_id + '-*/work/runtime-state'):
+    observed = subprocess.run(['/run/current-system/profile/bin/crun',
+                               '--cgroup-manager=disabled', '--root', root,
+                               'state', container_id], capture_output=True, text=True, timeout=10)
+    if observed.returncode:
+        continue
+    container = json.loads(observed.stdout)
+    if container.get('id') != container_id or container.get('status') != 'running':
+        continue
+    config = json.loads((pathlib.Path(root).parent / 'bundle/config.json').read_text())
+    annotations = config.get('annotations') or {}
+    assert annotations.get('org.hashbox.run') == run_id, 'running container run ID differs'
+    assert annotations.get('org.opencontainers.image.digest') == expected['manifest_digest'], 'running container OCI digest differs'
+    active.append({'container_id': container_id, 'pid': container.get('pid')})
+assert len(active) == 1, 'expected one running Attestor OCI container'
+connection = http.client.HTTPConnection('127.0.0.1', 18001, timeout=5)
+connection.request('HEAD', '/tee-report')
+assert connection.getresponse().status == 204, 'Attestor readiness response differs from 204'
+connection.close()
+print(json.dumps({'run_id': run_id, 'archive_sha256': digest.hexdigest(),
+                  'manifest_digest': metadata['manifest_digest'],
+                  'source_commit': metadata['commit'], 'container': active[0],
+                  'readiness_http_status': 204,
+                  'guest_boot_id': pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()},
+                 sort_keys=True))
+"""
+
 
 def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict,
                 vm_name: str | None = None, deployment_label: str = "cvm") -> None:
+    attestor_image = record["artifacts"].get("attestor_oci")
+    _require(isinstance(attestor_image, dict) and
+             re.fullmatch(r"[0-9a-f]{64}", attestor_image.get("archive_sha256", "")) is not None and
+             re.fullmatch(r"sha256:[0-9a-f]{64}", attestor_image.get("manifest_digest", "")) is not None and
+             re.fullmatch(r"[0-9a-f]{64}", record["artifacts"].get("attestor_service_source_sha256", "")) is not None,
+             "CVM deployment requires the managed service source and a builder-verified Attestor OCI image")
     group = record["groups"]["cvm"]["name"]
     vm = vm_name or record["resources"].get("cvm_name") or f"hbx-demo-{record['run_id'][:8]}"
     if vm_name is None:
@@ -108,6 +164,10 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
             "hashbox_demo_instance": vm}
     cloud_config = (
         "#cloud-config\n"
+        "write_files:\n"
+        "  - path: /var/lib/hashbox/run-id\n"
+        "    permissions: '0644'\n"
+        f"    content: '{record['run_id']}'\n"
         "runcmd:\n"
         "  - [sh, -c, 'cat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0']\n"
     )
@@ -210,10 +270,114 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
         "commands": ["az vm boot-diagnostics get-boot-log", "ssh-keyscan -t ed25519",
                      f"ssh hashbox@{ip} python3 -c <cvm-guest-check.py> {expected_cert_sha}"],
     }
-    instance.update(status="verified", guest_readback=guest_readback)
+    instance.update(status="secure-boot-verified", guest_readback=guest_readback)
     if vm == record["resources"].get("cvm_name"):
         record["cvm_guest_readback"] = guest_readback
     state.advance(root, record, "guest-secure-boot-verified")
+
+    _check_attestor(root, record, vm, guest, observation, complete_deployment=True)
+
+
+def _check_attestor(root: Path, record: dict, vm: str, guest: RemoteSSH,
+                    secure_boot_observation: dict | None = None, *,
+                    complete_deployment: bool = False) -> dict:
+    """Wait for one managed collector and bind its live OCI bytes to this run."""
+    attestor_image = record["artifacts"]["attestor_oci"]
+    _log("Waiting for the managed Attestor OCI service in the CVM...")
+    last_error = None
+    for attempt in range(30):
+        try:
+            guest.run(["python3", "-c", ATTESTOR_READY_SCRIPT], timeout=30)
+            break
+        except Exception as error:
+            last_error = error
+            if attempt == 29:
+                raise DemoError(f"Attestor did not become ready: {str(last_error)[:500]}") from error
+            time.sleep(10)
+    output = guest.run(["python3", "-c", ATTESTOR_GUEST_PROOF_SCRIPT, record["run_id"],
+                        json.dumps(attestor_image, sort_keys=True)], timeout=300)
+    attestor_observation = json.loads(output)
+    _require(attestor_observation.get("archive_sha256") == attestor_image["archive_sha256"] and
+             attestor_observation.get("manifest_digest") == attestor_image["manifest_digest"] and
+             attestor_observation.get("readiness_http_status") == 204,
+             "Attestor guest OCI digest or readiness differs")
+    attestor_readback = {
+        "checked_at": state.utc_now(), "observation": attestor_observation,
+        "proof_script_sha256": hashlib.sha256(ATTESTOR_GUEST_PROOF_SCRIPT.encode()).hexdigest(),
+        "commands": ["ssh hashbox@<pinned CVM> python3 -c <ATTESTOR_GUEST_PROOF_SCRIPT>",
+                     "crun state", "HEAD http://127.0.0.1:18001/tee-report"],
+    }
+    if secure_boot_observation is not None:
+        attestor_readback["secure_boot_observation"] = secure_boot_observation
+    instance = record["instances"][vm]
+    instance.setdefault("attestor_guest_checks", []).append(attestor_readback)
+    instance.update(status="verified", attestor_guest_readback=attestor_readback)
+    if vm == record["resources"].get("cvm_name"):
+        record["attestor_guest_readback"] = attestor_readback
+    if complete_deployment:
+        state.advance(root, record, "complete")
+    else:
+        state.save(root, record)
+    return attestor_readback
+
+
+def attestor_status(root: Path, run_id: str, vm_name: str | None = None) -> dict:
+    """Recheck the managed collector after a guest reboot and save that boot's identity."""
+    with state.locked(root, run_id):
+        record = state.load(root, run_id)
+        _require(record["phase"] == "complete", "Attestor status needs a completed run")
+        _require(isinstance(record["artifacts"].get("attestor_oci"), dict),
+                 "this run has no embedded Attestor OCI identity")
+        name = state.validate_instance_name(vm_name or record["resources"]["cvm_name"])
+        instance = (record.get("instances") or {}).get(name) or {}
+        expected_id = (record["groups"]["cvm"]["id"] +
+                       "/providers/Microsoft.Compute/virtualMachines/" + name)
+        _require(instance.get("vm_id", "").casefold() == expected_id.casefold() and
+                 instance.get("status") == "verified" and
+                 isinstance(instance.get("attestor_guest_readback"), dict),
+                 "instance has no completed managed Attestor proof")
+        profile = load_azure_profile(record["profile"], root)
+        _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
+                 profile.cvm_size == record["resources"].get("cvm_size"),
+                 "profile subscription or CVM size differs from the saved run")
+        azure = AzureCLI(record["subscription_id"])
+        account = azure.json("account", "show", timeout=60)
+        _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
+                 "Azure CLI subscription differs from the saved run")
+        _group_readback(azure, record, "cvm")
+        observed = azure.json("vm", "show", "--ids", expected_id, timeout=120)
+        security = observed.get("securityProfile") or {}
+        uefi = security.get("uefiSettings") or {}
+        disk = ((observed.get("storageProfile") or {}).get("osDisk") or {})
+        encryption = ((disk.get("managedDisk") or {}).get("securityProfile") or {}).get("securityEncryptionType")
+        image_id = ((observed.get("storageProfile") or {}).get("imageReference") or {}).get("id", "")
+        tags = observed.get("tags") or {}
+        _require(observed.get("id", "").casefold() == expected_id.casefold() and
+                 tags.get("hashbox_demo_run") == run_id and
+                 tags.get("hashbox_demo_role") == "cvm" and
+                 tags.get("hashbox_demo_instance") == name and
+                 (observed.get("hardwareProfile") or {}).get("vmSize") == profile.cvm_size and
+                 image_id.casefold() == record["resources"]["gallery_version_id"].casefold() and
+                 security.get("securityType") == "ConfidentialVM" and
+                 uefi.get("secureBootEnabled") is True and uefi.get("vTpmEnabled") is True and
+                 encryption == "VMGuestStateOnly", "live CVM identity or security profile differs")
+        view = azure.json("vm", "get-instance-view", "--resource-group",
+                          record["groups"]["cvm"]["name"], "--name", name, timeout=90)
+        _require("PowerState/running" in power_codes(view), "CVM is not running")
+        ip = instance["public_ip"]
+        pip = azure.json("network", "public-ip", "show", "--ids", instance["public_ip_id"], timeout=120)
+        _require(pip.get("id", "").casefold() == instance["public_ip_id"].casefold() and
+                 pip.get("ipAddress") == ip and
+                 (pip.get("tags") or {}).get("hashbox_demo_run") == run_id,
+                 "CVM public IP identity or address differs")
+        known_hosts = state.run_path(root, run_id) / f"{name}.known_hosts"
+        guest = RemoteSSH(ip, profile.ssh_private_key, known_hosts, user="hashbox")
+        expected_cert = record["artifacts"]["uefi_db_certificate_sha256"]
+        secure = json.loads(guest.run(["python3", "-c", GUEST_PROOF_SCRIPT, expected_cert], timeout=60))
+        _require(secure.get("secure_boot_enabled") is True and
+                 secure.get("uefi_db_certificate_sha256") == expected_cert and
+                 secure.get("tpm_device") == "/dev/tpm0", "fresh guest Secure Boot proof differs")
+        return _check_attestor(root, record, name, guest, secure)
 
 
 def _deallocate_failed_cvm(root: Path, azure: AzureCLI, record: dict,

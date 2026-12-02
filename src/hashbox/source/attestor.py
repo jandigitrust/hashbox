@@ -204,7 +204,7 @@ def build(root: Path, *, fetch_only: bool = False, builder_cache: bool = False) 
         command = ["docker", "buildx", "build", "--platform", "linux/amd64",
                    "--builder", builder, "--provenance=false", "--sbom=false",
                    "--output", "type=oci,dest=-" if builder_cache else f"type=oci,dest={pending}",
-                   "--file", str(root / "services/attestor/Dockerfile"), str(source)]
+                   "--file", str(source / "deploy/oci/Dockerfile"), str(source)]
         existing = subprocess.run(["docker", "buildx", "inspect", builder],
                                   capture_output=True, text=True, timeout=30) if builder_cache else None
         if existing is None or existing.returncode:

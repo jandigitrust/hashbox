@@ -168,6 +168,7 @@ saved builder is usable, a new builder is created after the quota check.
 .venv/bin/hashbox instance delete RUN_ID INSTANCE_NAME
 .venv/bin/hashbox group delete RUN_ID
 .venv/bin/hashbox status RUN_ID
+.venv/bin/hashbox attestor status RUN_ID
 .venv/bin/hashbox cleanup RUN_ID
 ```
 
@@ -183,9 +184,11 @@ bodies go under `.local/demo-runs/` and are excluded from source archives. The
 run signs the VHD, verifies the staged
 Blob byte-for-byte, publishes an exact Gallery version with one conditional
 REST PUT, deploys the CVM, and finishes only after Azure configuration and the
-guest Secure Boot, UEFI db and TPM checks pass. The image build also includes
-the pinned Attestor OCI artifact and IMA configuration. A completed `run` by
-itself does not launch Attestor or claim attestation.
+guest Secure Boot, UEFI db and TPM checks pass. The image build includes the
+pinned Attestor OCI artifact and IMA configuration. Shepherd starts that
+collector on each guest boot; `run` also checks its running OCI identity,
+archive SHA-256, manifest digest and local readiness before completion.
+Readiness is not an attestation result.
 
 `list` shows locally recorded runs and counts their current Azure CVMs;
 `instance list RUN_ID` shows the count, names, power states and addresses in
@@ -195,6 +198,8 @@ zero. `instance create RUN_ID` proposes the next name, such as
 source and Gallery identities, current CVM quota and price, then creates and
 guest-verifies one CVM without rebuilding the image. Run these commands
 sequentially; creating more VMs increases cost.
+An older Gallery image without the managed Attestor service needs a fresh run
+before it can be used for new instances through this CLI.
 
 `instance delete` checks exact IDs and ownership tags before removing that
 VM, its disk and its network resources. `group delete` removes the whole owned
@@ -212,26 +217,36 @@ limited to saved builder phases. It checks ownership before starting a
 deallocated builder, verifies the saved source, and restarts an interrupted
 Guix build only when no build or VHD is present. It never repeats an uncertain
 Gallery PUT.
+Resume rejects source archives from before the managed Attestor service before
+starting the builder or changing Azure resources. If the service marker is
+missing but its script exists in the original verified archive, resume restores
+the digest from those exact archived bytes.
 If your public IPv4 changed, set `HASHBOX_DEMO_SSH_SOURCE_CIDR` to the new
 `/32` before resuming; the resume path refreshes the owned builder SSH rule.
 `status` reads the saved run and current Azure resources. Keep Azure CLI access
 to the recorded subscription for deletion and cleanup.
 
-An earlier revision completed a live run with guest UEFI db verification; the
-current source revision needs its own live proof. See [PLAN.md](PLAN.md) for the workflow and
+An earlier managed Attestor image completed a live build, guest boot and
+reboot check. The updated Attestor pin and guest configuration need a fresh
+Guix image and CVM boot/reboot check. The earlier source archive and observations
+remain in their owner-only run record. See [PLAN.md](PLAN.md) for the workflow and
 [docs/architecture.md](docs/architecture.md) for module ownership. The OCI
 hello service is a separate manual step; it has no demo CLI command.
 
-## Attestor source and update check
+## Attestor source and service
 
 This checkout pins the unreleased Attestor `0.2.0` source by Git commit and
 checks its Git tree, Cargo manifest, lockfile and licence before an optional
 OCI build. No prebuilt Attestor package or mutable Git branch is used as the
-build input. Inspect the selected source in [ATTESTOR_LOCK.json](ATTESTOR_LOCK.json)
-and the build recipe in [services/attestor/Dockerfile](services/attestor/Dockerfile).
+build input. Inspect the selected source in [ATTESTOR_LOCK.json](ATTESTOR_LOCK.json).
+The build uses `deploy/oci/Dockerfile` and `.dockerignore` from that verified
+Attestor checkout, following its [OCI contract](https://github.com/jandigitrust/attestor/tree/main/deploy/oci).
+HashBox does not maintain a separate collector Dockerfile. The upstream recipe
+supplies system OpenSSL, TPM libraries and dependency attribution in the image.
 
 ```sh
 .venv/bin/hashbox attestor check
+.venv/bin/hashbox attestor status RUN_ID
 .venv/bin/hashbox attestor build --fetch-only
 .venv/bin/hashbox attestor build
 ```
@@ -243,6 +258,8 @@ new commit and offers
 `hashbox attestor upgrade`; that explicit command advances the source lock to
 a verified descendant. Rebuild the OCI artifact after an upgrade. An
 unavailable GitHub check leaves the existing pin selected and prints a warning.
+An upgrade does not replace the source archive captured by a saved run; use
+a fresh run to build an image with the new collector.
 
 `build` needs native `linux/amd64` Docker because this demo does not use QEMU.
 It saves a no-replace OCI archive and its source, archive, manifest, config and
@@ -250,73 +267,41 @@ layer digests under ignored `.local/attestor/`. A normal fresh run does this
 on the Azure builder, then places the exact OCI archive and metadata in the
 Guix image. The guest declaration enables IMA, mounts `securityfs` in the
 initrd, makes its measurement log readable, and grants `hashbox` access to
-TPM devices. A live run has launched this OCI artifact and passed a local
-Confido check; each new image still needs its own guest proof.
+TPM devices. Cloud-init supplies the run ID; Shepherd prepares the OCI bundle
+in guest tmpfs and starts Attestor with `crun` after cloud-init. It does this
+again after reboot. The collector listens only on guest `127.0.0.1:18001`.
+The bundle passes only `/dev/tpm0`; the Azure SNP/HCL report is read through
+the vTPM, so `/dev/sev-guest` may be absent. Activation grants read access to
+the exact IMA path used by the collector. Each preparation creates a private
+certificate directory in guest tmpfs, which supports the directory lock and
+hard links required by Attestor initialization. Its certificate identity is
+recreated after a guest reboot or service restart.
+The Guix launcher uses `crun` directly and does not apply Docker's default
+AppArmor profile or require Docker-specific AppArmor options.
 
-To verify a completed run, first build Confido `main` on the operator machine.
-This step needs Rust 1.98.0, Cargo, Git and a native C compiler; it does not
-build Attestor locally. Update an existing Confido checkout to current `main`
-before rebuilding it:
+`run` and `instance create` wait for the collector's local HEAD response,
+check one running `crun` container, hash the embedded OCI archive and match
+its metadata to the builder-verified manifest digest. They save the digest,
+container identity and guest boot ID in the owner-only run record. After a
+reboot, repeat that readback with `hashbox attestor status RUN_ID`; use
+`--name VM_NAME` for an additional instance. This command verifies the live
+Azure CVM and Secure Boot configuration before checking the guest. Plain
+`hashbox status` displays the saved Attestor readback and does not itself
+reconnect to the guest. The service log is `/var/log/hashbox-attestor.log`.
+The service execs a Python supervisor under Shepherd's PID and process group.
+A per-run lock prevents concurrent supervisors. After an unexpected supervisor
+exit, startup tears down that run's stale collector before launching another.
+Failed teardown retains runtime state and prevents a replacement from starting;
+after resolving the runtime failure, restart the Shepherd service to retry.
+The final successful guest proof and run completion share one state checkpoint.
 
-```sh
-mkdir -p .local/attestation-tools
-if [ ! -d .local/attestation-tools/confido/.git ]; then
-  git clone --branch main https://github.com/jandigitrust/confido.git \
-    .local/attestation-tools/confido
-fi
-git -C .local/attestation-tools/confido pull --ff-only origin main
-cargo build --locked --release \
-  --manifest-path .local/attestation-tools/confido/client/Cargo.toml
-```
-
-Use `hashbox status RUN_ID` for the VM name and IP. Connect with the private
-key matching the profile's `.pub` file and the host key pinned during `run`:
-
-```sh
-ssh -i PRIVATE_KEY -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=.local/demo-runs/RUN_ID/VM_NAME.known_hosts \
-  hashbox@CVM_IP
-```
-
-On the CVM, prepare and launch the image already embedded in the Guix system:
-
-```sh
-bundle=/dev/shm/attestor-RUN_ID
-python3 /etc/hashbox/prepare-attestor.py --run-id RUN_ID --output "$bundle"
-mkdir -m 700 "$bundle/runtime-state"
-sh /etc/hashbox/launch-attestor.sh "$bundle/bundle" \
-  /run/current-system/profile/bin/crun "$bundle/runtime-state" attestor-RUN_ID
-crun --cgroup-manager=disabled --root "$bundle/runtime-state" state attestor-RUN_ID
-```
-
-The bundle uses guest tmpfs because the minimal Guix root partition does not
-have room to unpack the OCI root filesystem. It disappears on reboot; prepare
-and launch it again after a reboot. The launcher writes runtime output to
-`$bundle/runtime-state/attestor-RUN_ID.log`. The service listens only on guest
-`127.0.0.1:18001`.
-
-Back on the operator machine, run:
-
-```sh
-python3 toolchain/attestor/verify-local.py RUN_ID --product Milan
-```
-
-`Milan` matches the sample [DCasv5 CVM family](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/dcasv5-series);
-select the documented processor family of a different CVM size. The verifier
-checks the exact Azure VM and image binding, Secure Boot, UEFI db certificate
-and embedded OCI digest. It
-collects two fresh nonce-bound reports through pinned SSH. The first report
-creates an owner-only `reference.json` containing the full ordered IMA log and
-SHA-256 PCR 10, then pins its local Git commit and file SHA-256 in a policy.
-Confido `main` verifies the second report against that policy and reference.
-The run evidence keeps both responses, the policy, reference and result under
-ignored `.local/demo-runs/RUN_ID/`. This is local self-enrollment for a demo,
-not an independently approved reference or TLS session binding. For an
-independent reference, review this image's build and measured boot, approve
-the exact reference bytes and scope, publish a signed
-[reference registry](https://github.com/teraveri/reference-value-registry)
-entry, and pin its issuer, commit and SHA-256 in the verifier policy. A
-reference from another image or kernel cannot be substituted.
+A prior run verified managed Attestor startup on first boot and after one Azure
+restart. The updated source pin and guest setup require their own guest proof.
+The collector exposes challenge-bound evidence on guest loopback. HashBox
+checks deployment identity and readiness. Its CLI does not request reports,
+approve references, appraise evidence or authenticate an application's TLS
+peer. Those responsibilities belong to an independent verifier and the
+consuming application.
 
 ## License
 

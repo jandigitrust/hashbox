@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import tarfile
 import time
 from typing import Any
 
@@ -24,7 +25,7 @@ from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder
                       _refresh_builder_ssh_rule, _retire_builder, _reusable_builder,
                       _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
 from .cli import AzureCLI, power_codes
-from .cvm import _deallocate_failed_cvm, _deploy_cvm
+from .cvm import _deallocate_failed_cvm, _deploy_cvm, attestor_status
 from .errors import DemoError, _log, _require
 from .gallery import _gallery, _grant_builder_blob, _stage_blob, _staging
 from .instances import (assert_owned_cvm_group, create_instance, delete_cvm_group,
@@ -101,7 +102,12 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     try:
         directory = state.run_path(root, run_id)
         source_sha, file_count = create_archive(root, directory / "source.tar.gz")
-        record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count)
+        with tarfile.open(directory / "source.tar.gz", "r:gz") as source:
+            service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+            _require(service is not None, "source archive lacks the managed Attestor service")
+            service_sha = hashlib.sha256(service.read()).hexdigest()
+        record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count,
+                                   attestor_service_source_sha256=service_sha)
         state.advance(root, record, "source-captured")
         _absent_groups(azure, record)
         _log(f"Selected region: {profile.location}; builder, staging, Gallery and CVM stay there.")
@@ -129,8 +135,8 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         _retire_builder(root, azure, record, delete_builder=delete_builder)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
-        state.advance(root, record, "complete")
-        _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
+        _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
+             f"{record['resources']['cvm_public_ip']}")
         _log(f"Gallery version: {record['resources']['gallery_version_id']}")
         _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
         return run_id
@@ -178,6 +184,18 @@ def _resume_locked(root: Path, run_id: str) -> str:
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     _require(digest == record["artifacts"]["source_archive_sha256"],
              "saved source archive differs from the builder source identity")
+    with tarfile.open(archive, "r:gz") as source:
+        try:
+            service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+        except KeyError:
+            service = None
+        _require(service is not None,
+                 "saved source predates the managed Attestor service; start a fresh run")
+        service_sha = hashlib.sha256(service.read()).hexdigest()
+    saved_service = record["artifacts"].get("attestor_service_source_sha256")
+    _require(saved_service in (None, service_sha), "saved managed service digest differs")
+    record["artifacts"]["attestor_service_source_sha256"] = service_sha
+    state.save(root, record)
     azure = AzureCLI(profile.subscription_id)
     account = azure.json("account", "show", timeout=60)
     _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
@@ -248,7 +266,6 @@ def _resume_locked(root: Path, run_id: str) -> str:
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
-        state.advance(root, record, "complete")
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
         _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
         return run_id
@@ -278,11 +295,12 @@ def status(root: Path, run_id: str) -> dict:
         "base_vhd_sha256": record["artifacts"].get("base_vhd_sha256"),
         "derived_vhd_sha256": record["artifacts"].get("derived_vhd_sha256"),
         "uefi_db_certificate_sha256": record["artifacts"].get("uefi_db_certificate_sha256"),
+        "attestor_service_source_sha256": record["artifacts"].get("attestor_service_source_sha256"),
         "blob_full_readback": record.get("blob_full_readback"),
         "gallery_version_id": record["resources"].get("gallery_version_id"),
         "cvm_azure_readback": record.get("cvm_azure_readback"),
         "cvm_guest_readback": record.get("cvm_guest_readback"),
-        "attestation": record.get("attestation"),
+        "attestor_guest_readback": record.get("attestor_guest_readback"),
         "blocker": record.get("blocker"),
         "cvm_id": record["resources"].get("cvm_id"),
         "cvm_public_ip": record["resources"].get("cvm_public_ip"),

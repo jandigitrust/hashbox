@@ -57,10 +57,13 @@ def _parser() -> argparse.ArgumentParser:
     group_delete.add_argument("run_id")
     cleanup = commands.add_parser("cleanup", help="delete only this run's tagged resource groups")
     cleanup.add_argument("run_id")
-    attestor_command = commands.add_parser("attestor", help="check and build the pinned Attestor source")
+    attestor_command = commands.add_parser("attestor", help="manage the pinned source and inspect a guest collector")
     attestor_commands = attestor_command.add_subparsers(dest="attestor_command", required=True)
     attestor_commands.add_parser("check", help="compare the pinned commit with upstream main")
     attestor_commands.add_parser("upgrade", help="pin a verified upstream descendant; rebuild afterward")
+    attestor_status = attestor_commands.add_parser("status", help="check a running CVM collector and save its OCI digest")
+    attestor_status.add_argument("run_id")
+    attestor_status.add_argument("--name", help="instance name; default: the first CVM")
     attestor_build = attestor_commands.add_parser(
         "build", help="build a linux/amd64 OCI archive from the pinned source"
     )
@@ -162,7 +165,9 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                 print(f"Attestor {after['version']}: {after['commit']}")
                 if before['commit'] != after['commit']:
                     print("Build the new OCI image with: hashbox attestor build")
-                    print("Attestor guest delivery is not yet wired into HashBox runs; existing runs are unchanged.")
+                    print("New image builds use the updated pin; existing Gallery images stay unchanged.")
+            elif args.attestor_command == "status":
+                print(json.dumps(demo.attestor_status(root, args.run_id, args.name), indent=2, sort_keys=True))
             elif args.attestor_command == "build":
                 attestor.advise(root, operation="Attestor OCI build")
                 print(json.dumps(attestor.build(root, fetch_only=args.fetch_only), indent=2, sort_keys=True))
