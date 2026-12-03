@@ -37,8 +37,10 @@ def _builder_from_group(azure: AzureCLI, profile: AzureProfile, group_name: str)
     """Read an explicitly selected HashBox builder without inventing past run state.
 
     The operator selects a group in the profile's subscription. Azure must
-    confirm its original owner, canonical VM, image and configured SSH key.
-    Reuse then applies the normal identity and deallocation checks.
+    confirm its original owner, canonical VM and image. Reuse then applies the
+    normal identity and deallocation checks. SSH authenticates the configured
+    key after startup: Azure's provisioning model can retain an older key after
+    the guest's authorized_keys has been updated through VMAccess.
     """
     match = re.fullmatch(r"hbx-demo-([0-9a-f]{16})-builder-rg", group_name)
     _require(match is not None, "selected builder must be a HashBox builder group")
@@ -53,11 +55,8 @@ def _builder_from_group(azure: AzureCLI, profile: AzureProfile, group_name: str)
     name = "hashbox-builder-" + hashlib.sha256(owner.encode()).hexdigest()[:10]
     vm = azure.json("vm", "show", "--resource-group", group_name, "--name", name, timeout=90)
     os_profile = vm.get("osProfile") or {}
-    keys = ((os_profile.get("linuxConfiguration") or {}).get("ssh") or {}).get("publicKeys") or []
-    _require(os_profile.get("adminUsername") == "hashbox-builder" and
-             any(isinstance(key, dict) and isinstance(key.get("keyData"), str) and
-                 " ".join(key["keyData"].split()[:2]) == profile.ssh_public_key for key in keys),
-             "selected builder does not authorize the profile's SSH key")
+    _require(os_profile.get("adminUsername") == "hashbox-builder",
+             "selected builder has a different administrator account")
     storage = vm.get("storageProfile") or {}
     image = storage.get("imageReference") or {}
     version = image.get("exactVersion") or image.get("version")

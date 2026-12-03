@@ -167,10 +167,13 @@ select its group explicitly:
 ```
 
 The group must be a deallocated HashBox builder in the selected subscription
-and region, with the profile's VM size and SSH key. HashBox checks Azure
-ownership tags, the canonical VM and public IP identities, managed identity
-and exact Ubuntu source image. A mismatch fails before starting the VM; this
-option never falls back to creating another builder. The new run records the
+and region, with the profile's VM size. HashBox checks Azure ownership tags,
+the canonical VM and public IP identities, administrator account, managed
+identity and exact Ubuntu source image before starting it. The current guest
+must accept the profile's SSH key; the host key is pinned through Azure and
+SSH authentication is checked after startup. Azure's original provisioning key
+can differ after a key update. This option never falls back to creating another
+builder. The new run records the
 borrowed group and original owner without reconstructing a completed historical
 run. It uses a separate build directory, shares `/gnu/store`, and retains the
 builder after publication. `--builder-group` cannot be combined with

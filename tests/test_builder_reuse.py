@@ -82,6 +82,13 @@ class BuilderReuseTests(unittest.TestCase):
             builder._builder_from_group(azure, self.profile, "unrelated-group")
         self.assertEqual(azure.reads, [])
 
+    def test_provisioning_key_does_not_override_current_guest_key_authorization(self):
+        data = copy.deepcopy(self.data)
+        data["vm"]["osProfile"]["linuxConfiguration"]["ssh"]["publicKeys"] = [
+            {"keyData": "ssh-ed25519 ORIGINAL-PROVISIONING-KEY"}]
+        _, reusable = self.resolve(data)
+        self.assertTrue(reusable)
+
     def test_identity_key_image_and_ownership_mismatches_fail(self):
         changes = [
             ("group", "location", "westeurope"),
@@ -91,8 +98,7 @@ class BuilderReuseTests(unittest.TestCase):
             ("vm", "tags", {"hashbox_demo_run": self.owner, "hashbox_demo_role": "cvm"}),
             ("vm", "hardwareProfile", {"vmSize": "Standard_D2s_v5"}),
             ("vm", "identity", {"principalId": "invalid"}),
-            ("vm", "osProfile", {"adminUsername": "hashbox-builder", "linuxConfiguration": {
-                "ssh": {"publicKeys": [{"keyData": "ssh-ed25519 ANOTHER-KEY"}]}}}),
+            ("vm", "osProfile", {"adminUsername": "another-admin"}),
             ("vm", "storageProfile", {"osDisk": {"osType": "Linux"}, "imageReference": {
                 "publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "latest"}}),
             ("pip", "id", "/subscriptions/another/pip"),
