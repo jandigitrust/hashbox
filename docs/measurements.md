@@ -21,11 +21,13 @@ private: it includes host evidence and deployment identifiers. The printed
 receipt contains only the output path, bundle digest, run and instance names,
 and `assessment: unappraised`.
 
-Take this file to Sanctio. Its `prepare` command requires a separately trusted
-platform policy and authenticates evidence using Confido. It produces a
+Take this file to [Sanctio](https://github.com/teraveri/sanctio).
+Its `prepare` command requires a separately trusted platform policy and
+authenticates evidence using Confido. It produces a
 candidate, not software approval. A publisher reviews the candidate, explicitly
-approves and signs a CoRIM with Sanctio, then submits it to **Tabula**, the
-reference registry. Submission is inactive; activation is a separate authorized
+approves and signs a CoRIM with Sanctio, then submits it to the
+[Tabula](https://github.com/teraveri/tabula) reference registry.
+Submission is inactive; activation is a separate authorized
 operation. Consumers retrieve active references through CoSERV and independently
 authorize the publisher and platform policy.
 HashBox does not need registry credentials or a publisher signing key.
