@@ -6,6 +6,16 @@ commands are read-only `regions` and `list`, `run`, bounded builder `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
 and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
 source artifact; `attestor status` refreshes one guest's collector readback.
+`measurements export` repeats those checks and exports a challenge-bound,
+unappraised observation through pinned SSH. Its versioned exchange format and
+approval boundary are defined in [measurements](measurements.md).
+
+The export file is consumed by Sanctio's `prepare` and `approve` commands.
+Sanctio submits the signed CoRIM to Tabula's Provisioning API; activation is a
+separate operation. Reference clients retrieve active material from Tabula over
+CoSERV. The guest Attestor endpoint remains `POST /tee-report` on loopback;
+registry APIs and credentials are configured on the publisher/consumer side.
+
 `src/hashbox/providers/azure/demo.py` keeps the
 fresh build order; `instances.py` manages later CVMs. `src/hashbox/operation/state.py` is the sole mutable run-record
 writer and commits checkpoints before Azure effects.
@@ -26,6 +36,7 @@ for prerequisites.
 | `builder.py` | OpenTofu builder, pinned SSH Guix build, Secure Boot signing, bounded retained-builder restart and retirement. |
 | `gallery.py` | Private Page Blob upload/readback and one conditional REST Gallery version publication. |
 | `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db, TPM and managed Attestor OCI proof, failure deallocation. |
+| `measurements.py` | Bounded fresh report collection and private export with a restricted deployment receipt. |
 | `instances.py` | Run-owned CVM inventory, extra-instance admission, exact resource deletion and CVM group deletion. |
 | `cli.py` | Bounded Azure CLI calls and instance power-code parsing. |
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |
@@ -49,7 +60,12 @@ The temporary Blob role is removed after publication. The builder is retained
 deallocated by default with its Guix store, disk and public IP. A later run
 may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the
-original owner. A local pool lock serializes builder use and deletion.
+original owner. A local pool lock serializes local runs. Conditional VM-tag
+claims coordinate current controllers across separate state directories; the
+cloud claim fences startup, SSH-rule changes, temporary Blob grants, retirement
+and owner cleanup. A claim is released after verified deallocation and RBAC
+cleanup, and is retained after an unresolved interruption. See the
+[reuse and recovery procedure](../README.md#find-and-choose-a-region).
 `--fresh-builder` bypasses reuse; `--delete-builder` creates and removes a
 fresh builder.
 The first CVM is created in a tagged group from the exact Gallery version. The

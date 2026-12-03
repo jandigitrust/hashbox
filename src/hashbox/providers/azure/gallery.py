@@ -11,6 +11,7 @@ from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .builder import _workdir
+from . import builder_claim
 from .cli import AzureCLI, AzureError
 from .errors import DemoError, _log, _require
 from .resources import _deployment, _json_file
@@ -44,6 +45,7 @@ def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
 
 
 def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
+    builder_claim.assert_held(azure, record)
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
     state.advance(root, record, "blob-role-create-submitted")
