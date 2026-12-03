@@ -33,6 +33,58 @@ def _owner(record: dict) -> str:
     return record.get("builder_owner_run_id", record["run_id"])
 
 
+def _builder_from_group(azure: AzureCLI, profile: AzureProfile, group_name: str) -> dict:
+    """Read an explicitly selected HashBox builder without inventing past run state.
+
+    The operator selects a group in the profile's subscription. Azure must
+    confirm its original owner, canonical VM, image and configured SSH key.
+    Reuse then applies the normal identity and deallocation checks.
+    """
+    match = re.fullmatch(r"hbx-demo-([0-9a-f]{16})-builder-rg", group_name)
+    _require(match is not None, "selected builder must be a HashBox builder group")
+    owner = match.group(1)
+    group_id = f"/subscriptions/{profile.subscription_id}/resourceGroups/{group_name}"
+    candidate = {
+        "run_id": owner, "subscription_id": profile.subscription_id, "location": profile.location,
+        "groups": {"builder": {"name": group_name, "id": group_id, "observed": True}},
+        "resources": {},
+    }
+    _group_readback(azure, candidate, "builder")
+    name = "hashbox-builder-" + hashlib.sha256(owner.encode()).hexdigest()[:10]
+    vm = azure.json("vm", "show", "--resource-group", group_name, "--name", name, timeout=90)
+    os_profile = vm.get("osProfile") or {}
+    keys = ((os_profile.get("linuxConfiguration") or {}).get("ssh") or {}).get("publicKeys") or []
+    _require(os_profile.get("adminUsername") == "hashbox-builder" and
+             any(isinstance(key, dict) and isinstance(key.get("keyData"), str) and
+                 " ".join(key["keyData"].split()[:2]) == profile.ssh_public_key for key in keys),
+             "selected builder does not authorize the profile's SSH key")
+    storage = vm.get("storageProfile") or {}
+    image = storage.get("imageReference") or {}
+    version = image.get("exactVersion") or image.get("version")
+    _require((storage.get("osDisk") or {}).get("osType") == "Linux" and
+             image.get("publisher") == "Canonical" and image.get("offer") == "ubuntu-24_04-lts" and
+             image.get("sku") == "server" and isinstance(version, str) and
+             re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version) is not None,
+             "selected builder lacks the expected pinned Ubuntu image")
+    principal = (vm.get("identity") or {}).get("principalId")
+    _require(isinstance(principal, str) and
+             re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", principal) is not None,
+             "selected builder lacks its managed identity")
+    pip = azure.json("network", "public-ip", "show", "--resource-group", group_name,
+                     "--name", name + "-pip", timeout=90)
+    address = pip.get("ipAddress")
+    try:
+        ipaddress.ip_address(address)
+    except ValueError:
+        raise DemoError("selected builder lacks a public IP address") from None
+    candidate["resources"] = {
+        "builder_vm_name": name, "builder_public_ip": address, "builder_principal_id": principal,
+        "builder_size": profile.builder_size, "builder_image_version": version,
+        "builder_ssh_public_key_sha256": hashlib.sha256(profile.ssh_public_key.encode()).hexdigest(),
+    }
+    return candidate
+
+
 def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
     """Read exact Azure identity and deallocated state before lending a builder."""
     group = origin["groups"]["builder"]

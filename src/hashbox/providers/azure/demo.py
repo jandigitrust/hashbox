@@ -21,7 +21,7 @@ from hashbox.source.attestor import advise as advise_attestor
 from .admission import _account_preflight, _absent_groups, _retail_vm_hourly, available_regions
 from .arm_templates import verify as verify_arm_templates
 from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder,
-                      _ensure_builder_running, _finish_existing_build,
+                      _builder_from_group, _ensure_builder_running, _finish_existing_build,
                       _refresh_builder_ssh_rule, _retire_builder, _reusable_builder,
                       _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
 from .cli import AzureCLI, power_codes
@@ -41,16 +41,19 @@ def regions(root: Path, profile_name: str) -> dict:
 
 def run(root: Path, profile_name: str, region: str | None = None,
         group: str | None = None, name: str | None = None,
-        delete_builder: bool = False, fresh_builder: bool = False) -> str:
+        delete_builder: bool = False, fresh_builder: bool = False,
+        builder_group: str | None = None) -> str:
     with state.builder_pool_locked(root):
-        return _run_locked(root, profile_name, region, group, name, delete_builder, fresh_builder)
+        return _run_locked(root, profile_name, region, group, name, delete_builder, fresh_builder, builder_group)
 
 
 def _run_locked(root: Path, profile_name: str, region: str | None,
                 group: str | None, name: str | None,
-                delete_builder: bool, fresh_builder: bool) -> str:
+                delete_builder: bool, fresh_builder: bool, builder_group: str | None = None) -> str:
     """Run one fresh demo. Failed groups remain for explicit status/cleanup."""
     os.umask(0o077)
+    _require(not builder_group or not (fresh_builder or delete_builder),
+             "--builder-group cannot be combined with --fresh-builder or --delete-builder")
     verify_arm_templates(root)
     advise_attestor(root, operation="new image build")
     profile = load_azure_profile(profile_name, root)
@@ -59,20 +62,28 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         profile = replace(profile, location=region)
     azure = AzureCLI(profile.subscription_id)
     key_sha = hashlib.sha256(profile.ssh_public_key.encode()).hexdigest()
-    candidates = ([] if fresh_builder or delete_builder else
-                  state.retained_builders(root, profile.subscription_id, profile.location,
-                                          profile.builder_size, key_sha))
+    if builder_group:
+        candidates = [_builder_from_group(azure, profile, builder_group)]
+    elif fresh_builder or delete_builder:
+        candidates = []
+    else:
+        candidates = state.retained_builders(root, profile.subscription_id, profile.location,
+                                            profile.builder_size, key_sha)
     profile = _account_preflight(azure, profile, builder_required=not bool(candidates))
     origin = None
     for candidate in candidates:
         if state.active_builder_borrowers(root, candidate["run_id"]):
+            _require(not builder_group, "selected builder has an unfinished local borrowing run")
             continue
         try:
             if _reusable_builder(azure, candidate):
                 origin = candidate
                 break
         except Exception as error:
+            if builder_group:
+                raise
             _log(f"Retained builder {candidate['run_id']} is not reusable: {error}")
+    _require(not builder_group or origin is not None, "selected builder is not deallocated and reusable")
     if candidates and origin is None:
         profile = _account_preflight(azure, profile, builder_required=True)
     if origin is not None:

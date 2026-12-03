@@ -158,6 +158,24 @@ size and SSH public key, then verifies its exact Azure identity and ownership.
 Each run has a separate remote workspace and shares the Guix store. If no
 saved builder is usable, a new builder is created after the quota check.
 
+If the builder still exists in Azure but its old local run state is unavailable,
+select its group explicitly:
+
+```sh
+.venv/bin/hashbox run --profile dev --region REGION \
+  --builder-group hbx-demo-ORIGINAL_RUN_ID-builder-rg
+```
+
+The group must be a deallocated HashBox builder in the selected subscription
+and region, with the profile's VM size and SSH key. HashBox checks Azure
+ownership tags, the canonical VM and public IP identities, managed identity
+and exact Ubuntu source image. A mismatch fails before starting the VM; this
+option never falls back to creating another builder. The new run records the
+borrowed group and original owner without reconstructing a completed historical
+run. It uses a separate build directory, shares `/gnu/store`, and retains the
+builder after publication. `--builder-group` cannot be combined with
+`--fresh-builder` or `--delete-builder`.
+
 ## Run and clean up
 
 ```sh
@@ -309,6 +327,8 @@ belong to the publisher, independent verifier and consuming application.
 
 Run `make check-measurements` after CLI setup to check export boundaries without
 Azure access or TPM hardware.
+Run `PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v` to include
+the explicit builder-reuse admission checks.
 
 ## License
 
