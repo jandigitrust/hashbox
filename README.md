@@ -158,6 +158,59 @@ size and SSH public key, then verifies its exact Azure identity and ownership.
 Each run has a separate remote workspace and shares the Guix store. If no
 saved builder is usable, a new builder is created after the quota check.
 
+If the builder still exists in Azure but its old local run state is unavailable,
+select its group explicitly:
+
+```sh
+.venv/bin/hashbox run --profile dev --region REGION \
+  --builder-group hbx-demo-ORIGINAL_RUN_ID-builder-rg
+```
+
+The group must be a deallocated HashBox builder in the selected subscription
+and region, with the profile's VM size. HashBox checks Azure ownership tags,
+the canonical VM and public IP identities, administrator account, managed
+identity and exact Ubuntu source image before starting it. The current guest
+must accept the profile's SSH key; the host key is pinned through Azure and
+SSH authentication is checked after startup. Azure's original provisioning key
+can differ after a key update. This option never falls back to creating another
+builder. The new run records the
+borrowed group and original owner without reconstructing a completed historical
+run. It uses a separate build directory, shares `/gnu/store`, and retains the
+builder after publication. `--builder-group` cannot be combined with
+`--fresh-builder` or `--delete-builder`.
+
+Reuse requires only the expected system-assigned managed identity, with no
+attached user-assigned identities and no existing direct Azure RBAC assignments
+in the selected subscription. Old staging Blob grants must be reconciled by
+their operator before reuse. If the original local run is available, it must
+also satisfy the normal retained-builder eligibility checks.
+
+Before startup, HashBox atomically sets the VM tag `hashbox_builder_claim` to the
+new run ID using the VM's ETag and
+[Compute PATCH `If-Match`](https://learn.microsoft.com/en-us/rest/api/compute/virtual-machines/update?view=rest-compute-2025-04-01).
+New builders receive their owner's claim at creation. A competing controller
+cannot change the claimed VM's SSH rule, grant its temporary Blob role, stop it
+or delete its owner group. Claims do not expire automatically. Use the same
+protocol version on all controllers; stop older controllers before upgrading.
+Azure administrators remain authoritative over VM metadata.
+
+`hashbox resume RUN_ID` can recover a borrowed builder from `source-captured`,
+`builder-reuse-start-submitted` or `builder-created`, as well as the existing
+build phases. It checks the saved source archive, cloud claim and current SSH
+authentication before continuing. A partially extracted early source archive
+is extracted again from those verified bytes. No build starts before the
+source checkpoint. A run interrupted before source capture can be cleaned up.
+
+Borrower cleanup revokes its recorded temporary Blob role, verifies VM
+deallocation and releases the cloud claim before marking the borrow released.
+If any step cannot be confirmed, cleanup stops with the claim retained. The
+builder group and Guix store remain. Owner cleanup also checks the cloud claim,
+including borrowers absent from its local state. Recover a crashed claim with
+the original run's `resume` or `cleanup`; when that state is lost, reconcile the
+exact VM and grants with its operator before clearing the claim. An older
+unclaimed builder can be adopted only after the same deallocation, identity and
+RBAC checks.
+
 ## Run and clean up
 
 ```sh
@@ -309,6 +362,8 @@ belong to the publisher, independent verifier and consuming application.
 
 Run `make check-measurements` after CLI setup to check export boundaries without
 Azure access or TPM hardware.
+Run `PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v` to include
+the explicit builder-reuse admission checks.
 
 ## License
 

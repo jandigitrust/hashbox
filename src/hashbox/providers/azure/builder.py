@@ -17,6 +17,7 @@ from hashbox.build.remote import RemoteSSH, pinned_host_key
 from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .cli import AzureCLI, power_codes
+from . import builder_claim
 from .errors import DemoError, _log, _require
 from .resources import _group_readback
 
@@ -31,6 +32,58 @@ def _archive_path(record: dict) -> str:
 
 def _owner(record: dict) -> str:
     return record.get("builder_owner_run_id", record["run_id"])
+
+
+def _builder_from_group(azure: AzureCLI, profile: AzureProfile, group_name: str) -> dict:
+    """Read an explicitly selected HashBox builder without inventing past run state.
+
+    The operator selects a group in the profile's subscription. Azure must
+    confirm its original owner, canonical VM and image. Reuse then applies the
+    normal identity and deallocation checks. SSH authenticates the configured
+    key after startup: Azure's provisioning model can retain an older key after
+    the guest's authorized_keys has been updated through VMAccess.
+    """
+    match = re.fullmatch(r"hbx-demo-([0-9a-f]{16})-builder-rg", group_name)
+    _require(match is not None, "selected builder must be a HashBox builder group")
+    owner = match.group(1)
+    group_id = f"/subscriptions/{profile.subscription_id}/resourceGroups/{group_name}"
+    candidate = {
+        "run_id": owner, "subscription_id": profile.subscription_id, "location": profile.location,
+        "groups": {"builder": {"name": group_name, "id": group_id, "observed": True}},
+        "resources": {},
+    }
+    _group_readback(azure, candidate, "builder")
+    name = "hashbox-builder-" + hashlib.sha256(owner.encode()).hexdigest()[:10]
+    vm = azure.json("vm", "show", "--resource-group", group_name, "--name", name, timeout=90)
+    os_profile = vm.get("osProfile") or {}
+    _require(os_profile.get("adminUsername") == "hashbox-builder",
+             "selected builder has a different administrator account")
+    storage = vm.get("storageProfile") or {}
+    image = storage.get("imageReference") or {}
+    version = image.get("exactVersion") or image.get("version")
+    _require((storage.get("osDisk") or {}).get("osType") == "Linux" and
+             image.get("publisher") == "Canonical" and image.get("offer") == "ubuntu-24_04-lts" and
+             image.get("sku") == "server" and isinstance(version, str) and
+             re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version) is not None,
+             "selected builder lacks the expected pinned Ubuntu image")
+    principal = (vm.get("identity") or {}).get("principalId")
+    _require(isinstance(principal, str) and
+             re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", principal) is not None,
+             "selected builder lacks its managed identity")
+    builder_claim.identity(vm, principal)
+    pip = azure.json("network", "public-ip", "show", "--resource-group", group_name,
+                     "--name", name + "-pip", timeout=90)
+    address = pip.get("ipAddress")
+    try:
+        ipaddress.ip_address(address)
+    except ValueError:
+        raise DemoError("selected builder lacks a public IP address") from None
+    candidate["resources"] = {
+        "builder_vm_name": name, "builder_public_ip": address, "builder_principal_id": principal,
+        "builder_size": profile.builder_size, "builder_image_version": version,
+        "builder_ssh_public_key_sha256": hashlib.sha256(profile.ssh_public_key.encode()).hexdigest(),
+    }
+    return candidate
 
 
 def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
@@ -51,6 +104,10 @@ def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
              (vm.get("identity") or {}).get("principalId", "").casefold() ==
              resources["builder_principal_id"].casefold(),
              "retained builder VM identity, size or principal differs")
+    builder_claim.identity(vm, resources["builder_principal_id"])
+    if (vm.get("tags") or {}).get(builder_claim.TAG):
+        return False
+    builder_claim.no_assignments(azure, resources["builder_principal_id"])
     pip_name = name + "-pip"
     pip = azure.json("network", "public-ip", "show", "--resource-group", group["name"],
                      "--name", pip_name, timeout=90)
@@ -96,6 +153,8 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     _tofu(root, ["init", "-input=false", "-no-color", "-lockfile=readonly"], environment, timeout=600)
     _tofu(root, ["validate", "-no-color"], environment, timeout=120)
     state.advance(root, record, "builder-apply-submitted")
+    record["builder_claim"] = "submitted"
+    state.save(root, record)
     _log("Creating the fresh builder resource group and VM...")
     _tofu(root, ["apply", "-auto-approve", "-input=false", "-no-color", f"-state={tfstate}"], environment, timeout=1800)
     actual_group = _tofu(root, ["output", f"-state={tfstate}", "-raw", "resource_group"], environment, timeout=30)
@@ -108,10 +167,13 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     _group_readback(AzureCLI(profile.subscription_id), record, "builder")
     record["groups"]["builder"]["observed"] = True
     record["resources"].update(builder_vm_name=vm, builder_public_ip=ip, builder_principal_id=principal)
+    builder_claim.claim(root, AzureCLI(profile.subscription_id), record, require_deallocated=False)
     state.advance(root, record, "builder-created")
 
 
-def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict) -> tuple[dict, str]:
+def _connect_builder(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict) -> RemoteSSH:
+    """Authenticate the current operator key over an Azure-pinned SSH channel."""
+    builder_claim.assert_held(azure, record)
     group = record["groups"]["builder"]["name"]
     vm = record["resources"]["builder_vm_name"]
     ip = record["resources"]["builder_public_ip"]
@@ -119,13 +181,21 @@ def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: d
     known_hosts = directory / "builder.known_hosts"
     pinned_host_key(azure, group, vm, ip, known_hosts)
     remote = RemoteSSH(ip, profile.ssh_private_key, known_hosts)
+    remote.run(["true"], timeout=60)
+    return remote
+
+
+def _builder_build(root: Path, record: dict, remote: RemoteSSH) -> tuple[dict, str]:
+    directory = state.run_path(root, record["run_id"])
     archive = directory / "source.tar.gz"
     _log("Uploading the bounded source archive to the builder...")
     remote.upload(archive, Path(_archive_path(record)).name, timeout=300)
     remote_sha = remote.run(["sha256sum", _archive_path(record)], timeout=60).split()[0]
     _require(remote_sha == record["artifacts"]["source_archive_sha256"], "builder source archive digest differs")
     workdir = _workdir(record)
-    remote.run(["sh", "-c", f"mkdir -m 700 {workdir} && tar -xzf {_archive_path(record)} -C {workdir}"], timeout=120)
+    # Early resume may repeat an interrupted extraction of this exact archive.
+    # No build starts until the source-on-builder checkpoint is durable.
+    remote.run(["sh", "-c", f"mkdir -p -m 700 {workdir} && tar -xzf {_archive_path(record)} -C {workdir}"], timeout=120)
     state.advance(root, record, "source-on-builder")
     _log("Checking authenticated Guix and Azure CLI on the builder...")
     remote.run_logged(f"install-guix-{record['run_id']}", f"sudo sh {workdir}/toolchain/builder/install-guix.sh", timeout=2700)
@@ -193,6 +263,7 @@ def _sign_base_vhd(root: Path, record: dict, remote: RemoteSSH,
 
 
 def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder: bool) -> None:
+    builder_claim.assert_held(azure, record)
     _log("Removing the temporary builder Blob role...")
     assignment = record["resources"].get("blob_role_assignment_id")
     if assignment:
@@ -209,6 +280,7 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         azure.group_wait_deleted(group)
         _require(not azure.group_exists(group), "builder group still exists after deletion")
         record["groups"]["builder"]["deleted"] = True
+        record["builder_claim"] = "released"
         state.advance(root, record, "builder-retired")
         return
     name = record["resources"]["builder_vm_name"]
@@ -233,11 +305,16 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         else:
             raise DemoError("retained builder did not deallocate within 10 minutes")
     record["builder_deallocation"] = "verified"
+    builder_claim.release(root, azure, record)
     state.advance(root, record, "builder-retained")
     _log(f"Builder {group} retained deallocated; disk and public IP still cost money.")
 
 
 def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> None:
+    if record.get("builder_claim") in {"unclaimed", "released", "not-acquired"}:
+        return
+    if record.get("builder_owner_run_id") and not record.get("builder_claim"):
+        return  # This run failed before attempting to acquire the shared VM.
     group = record["groups"]["builder"]["name"]
     if not azure.group_exists(group):
         return
@@ -252,11 +329,14 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         vm = owned[0] if owned else None
     if not vm:
         return
+    builder_claim.assert_held(azure, record)
     view = azure.json("vm", "get-instance-view", "--resource-group", group,
                       "--name", vm, timeout=90)
     if "PowerState/deallocated" in power_codes(view):
         record["builder_failure_deallocation"] = "verified"
         state.save(root, record)
+        if state.retained_builder_owner(record):
+            builder_claim.release(root, azure, record)
         return
     record["builder_failure_deallocation"] = "submitted"
     state.save(root, record)
@@ -269,6 +349,8 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         if "PowerState/deallocated" in codes:
             record["builder_failure_deallocation"] = "verified"
             state.save(root, record)
+            if state.retained_builder_owner(record):
+                builder_claim.release(root, azure, record)
             return
         time.sleep(20)
     raise DemoError("builder deallocation was submitted but not verified")
@@ -276,6 +358,7 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
 
 def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
     """Restart only the exact retained builder after verified deallocation."""
+    builder_claim.assert_held(azure, record)
     _group_readback(azure, record, "builder")
     group = record["groups"]["builder"]
     name = record["resources"]["builder_vm_name"]
@@ -324,6 +407,7 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
 
 
 def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
+    builder_claim.assert_held(azure, record)
     _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"] + "-nsg"
     expected_id = (record["groups"]["builder"]["id"] +

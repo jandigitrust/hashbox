@@ -150,6 +150,23 @@ def builder_pool_locked(project: Path):
         os.close(descriptor)
 
 
+def retained_builder_owner(record: dict) -> bool:
+    """Only completed owners or verified failures before staging may lend a VM."""
+    resources = record.get("resources") or {}
+    completed = (record.get("phase") == "complete" and
+                 record.get("builder_deallocation") == "verified")
+    failed_before_staging = (
+        record.get("phase") == "base-vhd-built" and bool(record.get("errors")) and
+        record.get("builder_failure_deallocation") == "verified" and
+        not resources.get("blob_role_assignment_id") and
+        not any((record.get("groups") or {}).get(role, {}).get("observed")
+                for role in ("image", "cvm"))
+    )
+    return ((completed or failed_before_staging) and
+            record.get("builder_disposition") == "retain" and
+            not record.get("builder_owner_run_id"))
+
+
 def retained_builders(project: Path, subscription_id: str, location: str,
                       size: str, public_key_sha256: str) -> list[dict]:
     """Find retained builders whose owner no longer has an active build."""
@@ -161,20 +178,7 @@ def retained_builders(project: Path, subscription_id: str, location: str,
             continue
         resources = record.get("resources") or {}
         group = (record.get("groups") or {}).get("builder") or {}
-        completed = (record.get("phase") == "complete" and
-                     record.get("builder_deallocation") == "verified")
-        # A failed signer leaves the Guix store intact. It can be lent only
-        # before staging, with no temporary Blob role or image/CVM group.
-        failed_before_staging = (
-            record.get("phase") == "base-vhd-built" and bool(record.get("errors")) and
-            record.get("builder_failure_deallocation") == "verified" and
-            not resources.get("blob_role_assignment_id") and
-            not any((record.get("groups") or {}).get(role, {}).get("observed")
-                    for role in ("image", "cvm"))
-        )
-        if ((completed or failed_before_staging) and
-                record.get("builder_disposition") == "retain" and
-                not record.get("builder_owner_run_id") and not group.get("deleted") and
+        if (retained_builder_owner(record) and not group.get("deleted") and
                 record.get("subscription_id", "").casefold() == subscription_id.casefold() and
                 record.get("location", "").casefold() == location.casefold() and
                 resources.get("builder_size") == size and

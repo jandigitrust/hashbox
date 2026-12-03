@@ -56,7 +56,10 @@ an OAuth2 client, and a publisher key authorized in Tabula for the selected
 namespace and environment. Obtain the platform policy independently; its
 `product`, `ark_sha256`, `minimum_tcb` and `launch_measurement` are trust inputs.
 The publisher and consumer can run on separate machines from the HashBox
-controller. They need no TPM to process an exported bundle.
+controller. They need no TPM to process an exported bundle. Preparation uses
+the approved native Confido Go/Veraison library; set `SANCTIO_CONFIDO_LIBRARY`
+to its absolute path as described in the
+[native handoff](https://github.com/teraveri/sanctio/blob/main/docs/native-confido.md).
 
 Create the publisher key once. Configure its public metadata in Tabula before
 publication, and distribute the public key to consumers through a trusted
@@ -86,6 +89,11 @@ For offline preparation, add both `--amd-chain /private/amd-chain.pem` and
 `--vcek /private/vcek.der`. The key, platform policy, candidate directory and
 output paths belong to Sanctio; they are not stored in HashBox run state.
 `approve` writes an approved signed CoRIM. It does not activate it in Tabula.
+Preparation defaults to strict `attested-snapshot/3`. For explicit `/4`
+firmware update, TCB and mitigation bounds, pass the same independently selected
+`--confido-policy FILE` to both `prepare` and `approve`. Sanctio pins its digest
+in candidate schema v2 and rejects approval under a different policy. Collection
+never derives or relaxes those bounds.
 
 Log in and submit the signed artifact. The registry URL is the Tabula origin,
 not the guest collector address:
@@ -145,6 +153,17 @@ reference material; a Verifier still needs to appraise fresh evidence.
 Tabula serves active references publicly in its current interface.
 Deactivation stops new service results; cached CoSERV results
 can remain valid for up to 30 seconds.
+
+For Confido's native SNP/vTPM/IMA engine, add `--confido --amd-chain FILE --vcek
+FILE` and the consumer's optional `--confido-policy FILE` to `material`. This
+exports `confido.cbor`, `confido-admission.json` and `certificate-table.bin`,
+after native admission, alongside the source references and receipt. It preserves
+the signed source's validity. The consumer adds its own EAR signing configuration,
+obtains the admitted material/model hashes, issues a fresh challenge and uses
+`confido-cli appraise-native`. Follow the complete
+[native procedure](https://github.com/teraveri/sanctio/blob/main/docs/native-confido.md#export-and-appraise-fresh-evidence).
+The [Azure qualification](qualification-2026-12-03.md) records one real execution
+and its build-versus-live measurement coverage.
 
 ## Exchange contract v1
 

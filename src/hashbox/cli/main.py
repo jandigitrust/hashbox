@@ -37,6 +37,8 @@ def _parser() -> argparse.ArgumentParser:
                      help="create a fresh builder and delete it after publication")
     run.add_argument("--fresh-builder", action="store_true",
                      help="create a new retained builder instead of reusing a compatible one")
+    run.add_argument("--builder-group",
+                     help="reuse this deallocated HashBox builder group, including without old local run state")
     resume = commands.add_parser("resume", help="continue an existing builder after transport loss")
     resume.add_argument("run_id")
     status = commands.add_parser("status", help="read local state and fresh Azure status")
@@ -128,7 +130,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                     print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
         elif args.command == "run":
             demo.run(root, args.profile, args.region, args.group, args.name,
-                     args.delete_builder, args.fresh_builder)
+                     args.delete_builder, args.fresh_builder, args.builder_group)
         elif args.command == "resume":
             demo.resume(root, args.run_id)
         elif args.command == "status":

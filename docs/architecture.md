@@ -60,7 +60,12 @@ The temporary Blob role is removed after publication. The builder is retained
 deallocated by default with its Guix store, disk and public IP. A later run
 may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the
-original owner. A local pool lock serializes builder use and deletion.
+original owner. A local pool lock serializes local runs. Conditional VM-tag
+claims coordinate current controllers across separate state directories; the
+cloud claim fences startup, SSH-rule changes, temporary Blob grants, retirement
+and owner cleanup. A claim is released after verified deallocation and RBAC
+cleanup, and is retained after an unresolved interruption. See the
+[reuse and recovery procedure](../README.md#find-and-choose-a-region).
 `--fresh-builder` bypasses reuse; `--delete-builder` creates and removes a
 fresh builder.
 The first CVM is created in a tagged group from the exact Gallery version. The
