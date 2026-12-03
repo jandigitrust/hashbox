@@ -13,13 +13,15 @@ and the guest; it creates no cloud resources. It repeats the live identity,
 Secure Boot, vTPM, embedded OCI digest and readiness checks used by
 `attestor status`. It then generates a random 32-byte nonce on the controller,
 requests `/tee-report` over pinned SSH to guest loopback and checks that the
-guest boot ID did not change. The report itself is not appraised by HashBox.
+guest boot ID did not change through metadata collection. Incomplete HTTP
+responses are rejected. The report itself is not appraised by HashBox.
 
 The output must be absent. Publication uses a temporary mode-0600 file and a
 no-clobber link. A failed collection creates no bundle. Keep this artifact
 private: it includes host evidence and deployment identifiers. The printed
 receipt contains only the output path, bundle digest, run and instance names,
-and `assessment: unappraised`.
+and `assessment: unappraised`. The file and output directory are synced before
+the success receipt is returned.
 
 Take this file to [Sanctio](https://github.com/teraveri/sanctio).
 Its `prepare` command requires a separately trusted platform policy and

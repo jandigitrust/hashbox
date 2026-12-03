@@ -49,7 +49,14 @@ try:
     response = connection.getresponse()
     require(response.status == 200, 'Attestor did not return evidence')
     require('no-store' in response.getheader('Cache-Control', '').lower(), 'missing no-store')
-    body = response.read(4 * 1024 * 1024 + 1)
+    body = bytearray()
+    while True:
+        chunk = response.read(min(65536, 4 * 1024 * 1024 + 1 - len(body)))
+        if not chunk:
+            break
+        body.extend(chunk)
+        require(len(body) <= 4 * 1024 * 1024, 'report size limit exceeded')
+    require(response.length in (None, 0), 'incomplete Attestor response')
     require(0 < len(body) <= 4 * 1024 * 1024, 'report size limit exceeded')
 finally:
     connection.close()
@@ -67,6 +74,7 @@ guest = {
 }
 require(all(value is None or isinstance(value, str) and 0 < len(value.encode()) <= 512
             for value in guest.values()), 'guest metadata limit exceeded')
+require(boot_path.read_text().strip() == before, 'guest boot changed during metadata collection')
 print(json.dumps({'report_base64': base64.b64encode(body).decode(), 'guest': guest},
                  separators=(',', ':')))
 '''
@@ -188,5 +196,12 @@ def export(root: Path, run_id: str, output: Path, vm_name: str | None = None) ->
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        # Persist the published name and temporary-name removal before issuing
+        # a success receipt. File fsync alone does not persist directory entries.
+        directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     return {"file": str(output), "sha256": hashlib.sha256(encoded).hexdigest(),
             "run_id": run_id, "instance_name": name, "assessment": "unappraised"}

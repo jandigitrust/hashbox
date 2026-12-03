@@ -3,10 +3,13 @@
 from contextlib import contextmanager, redirect_stdout
 import base64
 import copy
+import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -45,10 +48,25 @@ class MeasurementsTests(unittest.TestCase):
 
     def test_exact_report_bytes_and_private_metadata_projection(self):
         bundle = self.bundle()
-        self.assertEqual(base64.b64decode(bundle["report"]["data"]), self.report)
-        self.assertEqual(bundle["assessment"], "unappraised")
-        self.assertEqual(base64.b64decode(bundle["context"]["nonce_base64"]), self.nonce)
-        self.assertNotIn("DO_NOT_EXPORT", json.dumps(bundle))
+        # An exact contract assertion also rejects extra credential fields
+        # whose values have been encoded or renamed rather than copied literally.
+        self.assertEqual(bundle, {
+            "schema": "hashbox.measurements/v1", "profile": "azure-snp-vtpm-ima/1",
+            "assessment": "unappraised",
+            "context": {"nonce_base64": base64.b64encode(self.nonce).decode(),
+                        "requested_at": 100, "completed_at": 101, "elapsed_milliseconds": 1000},
+            "deployment": {
+                "run_id": "1" * 16, "instance_name": "test", "vm_id": "/subscriptions/test/vm",
+                "image_version_id": "/subscriptions/test/image",
+                "source_archive_sha256": "e" * 64, "vhd_sha256": "f" * 64,
+                "uefi_db_certificate_sha256": "0" * 64,
+                "attestor": {"commit": "a" * 40, "tree": "b" * 40,
+                             "archive_sha256": "c" * 64, "manifest_digest": "sha256:" + "d" * 64}},
+            "guest": {"boot_id": "boot", "kernel_release": "test-kernel", "os": "test-os",
+                      "guix_system": None, "kernel_package": "test-kernel"},
+            "report": {"encoding": "base64", "sha256": hashlib.sha256(self.report).hexdigest(),
+                       "data": base64.b64encode(self.report).decode()},
+        })
 
     def test_invalid_collection_and_deadlines_are_rejected(self):
         variants = []
@@ -143,19 +161,41 @@ class MeasurementsTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"concurrent writer")
             self.assertEqual(list(Path(directory).glob(".measurements-*")), [])
 
-    def collect_script(self, boot_ids, *, status=200, cache="no-store"):
+    def test_export_syncs_directory_after_publication_and_temporary_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                self.checked_guest(lambda *_: json.dumps(self.reply)):
+            output = Path(directory) / "bundle.json"
+            original_fsync = os.fsync
+            directory_syncs = []
+
+            def sync(descriptor):
+                if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                    self.assertEqual(json.loads(output.read_bytes())["assessment"], "unappraised")
+                    self.assertEqual(list(Path(directory).glob(".measurements-*")), [])
+                    directory_syncs.append(descriptor)
+                original_fsync(descriptor)
+
+            with patch.object(measurements.os, "fsync", side_effect=sync):
+                measurements.export(Path(directory), "1" * 16, output)
+            self.assertEqual(len(directory_syncs), 1)
+
+    def collect_script(self, boot_ids, *, status=200, cache="no-store", content_length=None, wire=None):
         """Execute the real guest program with only its I/O boundaries replaced."""
         body = self.report
 
-        class Response:
-            def getheader(self, *_):
-                return cache
+        if wire is None:
+            length = len(body) if content_length is None else content_length
+            wire = (f"HTTP/1.1 {status} Test\r\nCache-Control: {cache}\r\n"
+                    f"Content-Length: {length}\r\n\r\n").encode() + body
 
-            def read(self, limit):
-                return body[:limit]
+        class Socket:
+            def makefile(self, *_):
+                return io.BytesIO(wire)
 
-        response = Response()
-        response.status = status
+        # Keep the actual HTTP framing parser: a complete JSON prefix can
+        # still be an incomplete HTTP message and must not be exported.
+        response = http.client.HTTPResponse(Socket())
+        response.begin()
         output = io.StringIO()
         with patch("sys.argv", ["collector", base64.b64encode(self.nonce).decode(), "boot"]), \
                 patch("pathlib.Path.read_text", side_effect=boot_ids), \
@@ -172,12 +212,27 @@ class MeasurementsTests(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def test_guest_program_preserves_response_and_rejects_reboot_or_cached_reply(self):
-        result = self.collect_script(["boot", "boot"])
+        result = self.collect_script(["boot", "boot", "boot"])
         self.assertEqual(base64.b64decode(result["report_base64"]), self.report)
         for boot_ids, options in [(["reboot"], {}), (["boot", "reboot"], {}),
+                                  (["boot", "boot", "reboot"], {}),
                                   (["boot"], {"status": 503}), (["boot"], {"cache": "public"})]:
             with self.subTest(boot_ids=boot_ids, options=options), self.assertRaises(RuntimeError):
                 self.collect_script(boot_ids, **options)
+
+    def test_guest_program_rejects_incomplete_content_length_or_chunks(self):
+        with self.assertRaisesRegex(RuntimeError, "incomplete Attestor response"):
+            self.collect_script(["boot"], content_length=len(self.report) + 1)
+        wire = (b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n" +
+                f"{len(self.report) + 1:x}\r\n".encode() + self.report)
+        with self.assertRaises(http.client.IncompleteRead):
+            self.collect_script(["boot"], wire=wire)
+
+    def test_guest_program_preserves_large_complete_response(self):
+        self.report += b" " * (2 * 65536)
+        result = self.collect_script(["boot", "boot", "boot"])
+        self.assertEqual(base64.b64decode(result["report_base64"]), self.report)
 
     def test_guest_program_rejects_oversized_report(self):
         self.report = b"x" * (4 * 1024 * 1024 + 1)
