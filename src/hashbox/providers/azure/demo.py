@@ -13,7 +13,6 @@ import tarfile
 import time
 from typing import Any
 
-from hashbox.build.remote import RemoteSSH
 from hashbox.build.source_archive import create as create_archive
 from hashbox.operation import state
 from hashbox.project.config import load_azure_profile
@@ -23,7 +22,8 @@ from .arm_templates import verify as verify_arm_templates
 from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder,
                       _builder_from_group, _ensure_builder_running, _finish_existing_build,
                       _refresh_builder_ssh_rule, _retire_builder, _reusable_builder,
-                      _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
+                      _sign_base_vhd, _archive_path, _workdir, _resume_builder_install, _connect_builder)
+from . import builder_claim
 from .cli import AzureCLI, power_codes
 from .cvm import _deallocate_failed_cvm, _deploy_cvm, attestor_status
 from .errors import DemoError, _log, _require
@@ -52,8 +52,11 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
                 delete_builder: bool, fresh_builder: bool, builder_group: str | None = None) -> str:
     """Run one fresh demo. Failed groups remain for explicit status/cleanup."""
     os.umask(0o077)
-    _require(not builder_group or not (fresh_builder or delete_builder),
+    explicit_builder = builder_group is not None
+    _require(not explicit_builder or not (fresh_builder or delete_builder),
              "--builder-group cannot be combined with --fresh-builder or --delete-builder")
+    _require(not explicit_builder or re.fullmatch(r"hbx-demo-[0-9a-f]{16}-builder-rg", builder_group) is not None,
+             "selected builder must be a HashBox builder group")
     verify_arm_templates(root)
     advise_attestor(root, operation="new image build")
     profile = load_azure_profile(profile_name, root)
@@ -62,8 +65,12 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         profile = replace(profile, location=region)
     azure = AzureCLI(profile.subscription_id)
     key_sha = hashlib.sha256(profile.ssh_public_key.encode()).hexdigest()
-    if builder_group:
+    if explicit_builder:
         candidates = [_builder_from_group(azure, profile, builder_group)]
+        owner = candidates[0]["run_id"]
+        if state.run_path(root, owner).exists():
+            _require(state.retained_builder_owner(state.load(root, owner)),
+                     "selected builder's original local run is not eligible to lend it")
     elif fresh_builder or delete_builder:
         candidates = []
     else:
@@ -73,17 +80,17 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     origin = None
     for candidate in candidates:
         if state.active_builder_borrowers(root, candidate["run_id"]):
-            _require(not builder_group, "selected builder has an unfinished local borrowing run")
+            _require(not explicit_builder, "selected builder has an unfinished local borrowing run")
             continue
         try:
             if _reusable_builder(azure, candidate):
                 origin = candidate
                 break
         except Exception as error:
-            if builder_group:
+            if explicit_builder:
                 raise
             _log(f"Retained builder {candidate['run_id']} is not reusable: {error}")
-    _require(not builder_group or origin is not None, "selected builder is not deallocated and reusable")
+    _require(not explicit_builder or origin is not None, "selected builder is not deallocated and reusable")
     if candidates and origin is None:
         profile = _account_preflight(azure, profile, builder_required=True)
     if origin is not None:
@@ -104,6 +111,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
                       "cvm_vm_per_hour": cvm_hourly, "excludes": "disks, IPs, Blob, Gallery and transfer"}
     if origin is not None:
         record["builder_owner_run_id"] = origin["run_id"]
+        record["builder_claim"] = "unclaimed"
         record["groups"]["builder"] = deepcopy(origin["groups"]["builder"])
         record["groups"]["builder"]["borrowed_from"] = origin["run_id"]
         for key in ("builder_vm_name", "builder_public_ip", "builder_principal_id"):
@@ -133,11 +141,13 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
             _builder_apply(root, profile, record)
         else:
             state.advance(root, record, "builder-reuse-start-submitted")
+            builder_claim.claim(root, azure, record)
             _log(f"Reusing deallocated builder from run {origin['run_id']} and its Guix store...")
             _ensure_builder_running(root, azure, record)
             _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
             state.advance(root, record, "builder-created")
-        metadata, cert_b64 = _builder_build(root, profile, azure, record)
+        remote = _connect_builder(root, profile, azure, record)
+        metadata, cert_b64 = _builder_build(root, record, remote)
         _create_group(root, azure, record, "image")
         _staging(root, azure, record)
         _grant_builder_blob(root, azure, record)
@@ -181,8 +191,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
     verify_arm_templates(root)
     advise_attestor(root, operation="builder resume")
     record = state.load(root, run_id)
+    early_reuse = (bool(record.get("builder_owner_run_id")) and
+                   record["phase"] in {"source-captured", "builder-reuse-start-submitted", "builder-created"})
     _require(record["phase"] in {"source-on-builder", "builder-install-resume-submitted",
-                                 "builder-ready", "resume-builder-wait", "blob-role-created"},
+                                 "builder-ready", "resume-builder-wait", "blob-role-created"} or early_reuse,
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -212,27 +224,26 @@ def _resume_locked(root: Path, run_id: str) -> str:
     _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
              "Azure CLI did not return this run's subscription")
     try:
-        profile = _account_preflight(azure, profile)
-        if record.get("builder_owner_run_id"):
-            profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
-        _require(profile.builder_image_version == record["resources"].get("builder_image_version"),
+        _require(profile.builder_image_version in ("auto", record["resources"].get("builder_image_version")),
                  "builder image version differs from the saved run")
+        profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
+        profile = _account_preflight(azure, profile, builder_required=False)
         hourly = _retail_vm_hourly(profile, profile.builder_size)
         _log(f"Retained builder compute retail: ${hourly:.3f}/h while running; disk and IP extra.")
+        builder_claim.claim(root, azure, record)
         _ensure_builder_running(root, azure, record)
         _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
-        directory = state.run_path(root, run_id)
-        remote = RemoteSSH(record["resources"]["builder_public_ip"], profile.ssh_private_key,
-                           directory / "builder.known_hosts")
-        for attempt in range(20):
-            try:
-                source_digest = remote.run(["sha256sum", _archive_path(record)], timeout=60).split()[0]
-                break
-            except Exception:
-                if attempt == 19:
-                    raise
-                time.sleep(15)
-        _require(source_digest == digest, "builder source archive differs from the saved run")
+        remote = _connect_builder(root, profile, azure, record)
+        if not early_reuse:
+            for attempt in range(20):
+                try:
+                    source_digest = remote.run(["sha256sum", _archive_path(record)], timeout=60).split()[0]
+                    break
+                except Exception:
+                    if attempt == 19:
+                        raise
+                    time.sleep(15)
+            _require(source_digest == digest, "builder source archive differs from the saved run")
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume setup: {type(error).__name__}: {error}")
         try:
@@ -241,9 +252,14 @@ def _resume_locked(root: Path, run_id: str) -> str:
             state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
         raise
     try:
-        if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
+        if early_reuse:
+            metadata, cert_b64 = _builder_build(root, record, remote)
+            _create_group(root, azure, record, "image")
+            _staging(root, azure, record)
+            _grant_builder_blob(root, azure, record)
+        elif previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
             _resume_builder_install(root, record, remote)
-        if previous_phase in {"source-on-builder", "builder-install-resume-submitted",
+        if not early_reuse and previous_phase in {"source-on-builder", "builder-install-resume-submitted",
                               "builder-ready", "resume-builder-wait"}:
             state.advance(root, record, "resume-builder-wait")
             _finish_existing_build(root, record, remote)
@@ -253,7 +269,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _create_group(root, azure, record, "image")
             _staging(root, azure, record)
             _grant_builder_blob(root, azure, record)
-        else:
+        elif not early_reuse:
             _group_readback(azure, record, "image")
             metadata = record["artifacts"]
             _require(metadata.get("schema") == "hashbox.demo-secure-boot/v1" and
@@ -400,10 +416,30 @@ def _cleanup_locked(root: Path, run_id: str) -> None:
         if not record.get("builder_owner_run_id"):
             borrowers = state.active_builder_borrowers(root, run_id)
             _require(not borrowers, f"builder is referenced by unfinished runs: {', '.join(borrowers)}")
+            group = record["groups"]["builder"]["name"]
+            if azure.group_exists(group):
+                _group_readback(azure, record, "builder")
+                vms = azure.json("vm", "list", "--resource-group", group, timeout=90)
+                if vms:
+                    _require(len(vms) == 1 and vms[0].get("name") == builder_claim.vm_name(record),
+                             "builder group contains unexpected VMs; refusing cleanup")
+                    builder_claim.claim(root, azure, record, require_deallocated=False)
+        else:
+            group = record["groups"]["builder"]["name"]
+            claim_status = record.get("builder_claim")
+            never_started = (claim_status == "unclaimed" or
+                             (claim_status is None and record["phase"] in {"allocated", "source-captured"}))
+            already_retained = claim_status is None and record.get("builder_deallocation") == "verified"
+            if claim_status == "releasing":
+                builder_claim.release(root, azure, record)
+            elif (claim_status not in {"released", "not-acquired"} and not never_started and
+                  not already_retained and azure.group_exists(group)):
+                builder_claim.claim(root, azure, record, require_deallocated=False)
+                _retire_builder(root, azure, record, delete_builder=False)
+            record["groups"]["builder"]["borrow_released"] = True
+            state.save(root, record)
         for role in ("cvm", "image", "builder"):
             if role == "builder" and record.get("builder_owner_run_id"):
-                record["groups"]["builder"]["borrow_released"] = True
-                state.save(root, record)
                 continue
             group = record["groups"][role]["name"]
             if not azure.group_exists(group):
@@ -413,6 +449,8 @@ def _cleanup_locked(root: Path, run_id: str) -> None:
             _group_readback(azure, record, role)
             if role == "cvm":
                 assert_owned_cvm_group(azure, record)
+            if role == "builder" and record.get("builder_claim") == "held":
+                builder_claim.assert_held(azure, record)
             state.advance(root, record, f"cleanup-{role}-submitted")
             _log(f"Deleting owned {role} group {group}...")
             azure.group_delete(group)
