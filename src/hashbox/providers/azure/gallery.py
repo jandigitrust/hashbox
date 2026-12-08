@@ -23,7 +23,8 @@ def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
     _log("Creating private VHD staging storage...")
     response = _deployment(root, azure, record, "image", "staging",
                            "infra/providers/azure/cvm/staging.arm.json",
-                           {"storageAccountName": account, "location": record["location"], "resourceTags": tags})
+                           {"storageAccountName": account, "location": record["location"], "resourceTags": tags},
+                           pre_phases={"image-group-created"})
     _staging_readback(root, azure, record, response)
 
 
@@ -260,7 +261,8 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str, *, resume
     if resume in {"gallery-submitted", "definition-submitted"}:
         _read_image_deployment(root, azure, record, "gallery", common)
     else:
-        _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json", common)
+        _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json",
+                    common, pre_phases={"builder-retained", "builder-retired"})
     gallery_readback = azure.json("sig", "show", "--resource-group", group, "--gallery-name", gallery)
     _require(gallery_readback.get("id", "").casefold() ==
              (record["groups"]["image"]["id"] +
@@ -273,7 +275,7 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str, *, resume
         _read_image_deployment(root, azure, record, "definition", definition_parameters)
     else:
         _deployment(root, azure, record, "image", "definition", "infra/providers/azure/cvm/gallery-definition.arm.json",
-                    definition_parameters)
+                    definition_parameters, pre_phases={"gallery-submitted"})
     image = azure.json("sig", "image-definition", "show", "--resource-group", group,
                        "--gallery-name", gallery, "--gallery-image-definition", definition)
     expected_image_id = (record["groups"]["image"]["id"] +

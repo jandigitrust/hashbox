@@ -30,7 +30,8 @@ def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:
 
 
 def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str,
-                template: str, parameters: dict, *, timeout: int = 1800) -> dict:
+                template: str, parameters: dict, *, pre_phases: set[str],
+                timeout: int = 1800) -> dict:
     directory = state.run_path(root, record["run_id"])
     params_path = directory / f"{label}.parameters.json"
     request = {
@@ -40,25 +41,30 @@ def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str
     }
     group = record["groups"][role]["name"]
     name = f"hbx-{label}-{record['run_id']}"
+    submitted = f"{label}-submitted"
     if params_path.exists() or params_path.is_symlink():
-        # The request may have been saved immediately before an interrupted
-        # submitted-phase checkpoint. An uncertain ARM write must be read back,
-        # never replayed with a newly written parameters file.
         expected = (json.dumps(request, sort_keys=True, indent=2) + "\n").encode("utf-8")
         _require(params_path.is_file() and not params_path.is_symlink() and
                  params_path.read_bytes() == expected,
                  f"saved {label} ARM request differs from this run")
-        response = azure.json("deployment", "group", "show", "--resource-group", group,
-                              "--name", name, timeout=120)
-        properties = response.get("properties") if isinstance(response, dict) else None
-        _require(isinstance(properties, dict) and
-                 properties.get("parameters") == request["parameters"] and
-                 properties.get("provisioningState") == "Succeeded",
-                 f"saved {label} ARM deployment has not succeeded with these parameters")
-        state.advance(root, record, f"{label}-submitted")
-        return response
-    _json_file(params_path, request)
-    state.advance(root, record, f"{label}-submitted")
+        if record["phase"] == submitted:
+            # The checkpoint precedes the Azure call, so its presence means
+            # the write may have happened. Reconcile it without a second send.
+            response = azure.json("deployment", "group", "show", "--resource-group", group,
+                                  "--name", name, timeout=120)
+            properties = response.get("properties") if isinstance(response, dict) else None
+            _require(isinstance(properties, dict) and
+                     properties.get("parameters") == request["parameters"] and
+                     properties.get("provisioningState") == "Succeeded",
+                     f"saved {label} ARM deployment has not succeeded with these parameters")
+            return response
+    _require(record["phase"] in pre_phases,
+             f"{label} ARM deployment is not in its pre-submission phase")
+    if not params_path.exists():
+        _json_file(params_path, request)
+    # A saved file with a pre-submission phase cannot have reached Azure: the
+    # durable submitted checkpoint is written before the first create call.
+    state.advance(root, record, submitted)
     response = azure.json(
         "deployment", "group", "create",
         "--resource-group", group,

@@ -186,7 +186,9 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     state.save(root, record)
     response = _deployment(root, azure, record, "cvm", deployment_label,
                            "infra/providers/azure/deployment/cvm.arm.json",
-                           _cvm_parameters(profile, record, vm), timeout=3600)
+                           _cvm_parameters(profile, record, vm),
+                           pre_phases={"complete" if vm_name is not None else "cvm-group-created"},
+                           timeout=3600)
     _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
 
 
