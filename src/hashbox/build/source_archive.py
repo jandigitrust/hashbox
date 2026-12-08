@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -67,6 +68,12 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
     key_bytes = private_key.read_bytes() if private_key else None
     if key_bytes is not None and not key_bytes:
         raise SourceError("Secure Boot private key is empty")
+    encoded_keys = [base64.b64encode(key_bytes)] if key_bytes else []
+    if key_bytes:
+        for block in re.finditer(
+                rb"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s*(.*?)\s*-----END \1-----",
+                key_bytes, flags=re.S):
+            encoded_keys.append(re.sub(rb"\s+", b"", block.group(2)))
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with output.open("xb") as target:
@@ -87,9 +94,11 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
                             content.decode("utf-8")
                         except UnicodeDecodeError as error:
                             raise SourceError(f"non-text source file: {relative}") from error
+                        compact = re.sub(rb"\s+", b"", content)
                         if (b"\0" in content or
                                 re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
-                                (b"PuTTY-" + b"User-Key-File-") in content):
+                                (b"PuTTY-" + b"User-Key-File-") in content or
+                                any(len(value) >= 256 and value in compact for value in encoded_keys)):
                             raise SourceError(f"source contains binary data or private-key material: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)

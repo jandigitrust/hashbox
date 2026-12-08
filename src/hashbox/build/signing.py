@@ -286,7 +286,10 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
         offset, content = _indirect_content(cms, 0x04)
         if content != body:
             raise SigningError("signed Authenticode content differs from the EFI digest")
-        cms[offset] = 0x30  # PKCS7 IDC is an ASN.1 SEQUENCE, not CMS's OCTET STRING.
+        # CMS signs the eContent value octets. Authenticode uses the same
+        # octets with a SEQUENCE tag; the tag itself is outside the digest.
+        # sbverify below checks the resulting PKCS7 against the real EFI.
+        cms[offset] = 0x30
         (work / "signature.pk7").write_bytes(cms)
         attached = work / "attached.efi"
         shutil.copyfile(unsigned, attached)

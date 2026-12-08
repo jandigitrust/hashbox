@@ -29,7 +29,7 @@ from .cli import AzureCLI, power_codes
 from .cvm import _deallocate_failed_cvm, _deploy_cvm, attestor_status
 from .errors import DemoError, _log, _require
 from .gallery import (_gallery, _grant_builder_blob, _recover_builder_blob_role,
-                      _recover_staging, _stage_blob, _staging)
+                      _recover_gallery, _recover_staging, _stage_blob, _staging)
 from .instances import (assert_owned_cvm_group, create_instance, delete_cvm_group,
                         delete_instance, list_instances, list_runs)
 from .resources import _create_group, _group_readback
@@ -181,7 +181,11 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "unsigned-entry-downloaded", "signed-entry-upload-submitted",
                                  "signed-vhd-ready", "image-group-create-submitted",
                                  "image-group-created", "staging-submitted", "staging-created",
-                                 "blob-role-create-submitted"},
+                                 "blob-role-create-submitted", "blob-upload-submitted", "blob-verified",
+                                 "gallery-version-put-submitted", "gallery-version-provisioned",
+                                 "gallery-api-checked", "blob-role-delete-submitted",
+                                 "blob-role-deleted", "builder-deallocate-submitted",
+                                 "builder-retained", "builder-delete-submitted", "builder-retired"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -191,7 +195,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
              "resume profile subscription or VM sizes differ from saved run")
     _require(record["resources"].get("secure_boot_certificate_sha256"),
              "saved run predates operator-local signing; start a fresh run")
-    cert_sha, _ = certificate_identity(profile, root)
+    cert_sha, cert_der = certificate_identity(profile, root)
     _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
              "resume Secure Boot certificate differs from saved run")
     profile = replace(profile, location=record["location"])
@@ -218,6 +222,22 @@ def _resume_locked(root: Path, run_id: str) -> str:
     _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
              "Azure CLI did not return this run's subscription")
     try:
+        published_phases = {"gallery-version-put-submitted", "gallery-version-provisioned",
+                            "gallery-api-checked", "blob-role-delete-submitted",
+                            "blob-role-deleted", "builder-deallocate-submitted",
+                            "builder-retained", "builder-delete-submitted", "builder-retired"}
+        if previous_phase in published_phases:
+            # The Blob was fully verified before the conditional Gallery PUT.
+            # No builder restart or repeated upload is needed from this point.
+            _account_preflight(azure, profile, builder_required=False)
+            _group_readback(azure, record, "image")
+            _recover_gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"))
+            _retire_builder(root, azure, record,
+                            delete_builder=record.get("builder_disposition", "delete") == "delete")
+            _create_group(root, azure, record, "cvm")
+            _deploy_cvm(root, profile, azure, record)
+            _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
+            return run_id
         profile = _account_preflight(azure, profile)
         if record.get("builder_owner_run_id"):
             profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
@@ -245,6 +265,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _deallocate_failed_builder(root, azure, record)
         except Exception as deallocation_error:
             state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
+        try:
+            _deallocate_failed_cvm(root, azure, record)
+        except Exception as deallocation_error:
+            state.record_error(root, record, f"CVM deallocation unresolved: {deallocation_error}")
         raise
     try:
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
@@ -293,7 +317,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
                      metadata.get("uefi_db_certificate_sha256"), "UEFI DB certificate differs")
             _require(metadata.get("uefi_db_certificate_sha256") == cert_sha,
                      "resumed VHD certificate differs from local signer")
-        _stage_blob(root, profile, record)
+        if previous_phase in {"blob-upload-submitted", "blob-verified"}:
+            _stage_blob(root, profile, record, upload=False)
+        else:
+            _stage_blob(root, profile, record)
         _gallery(root, azure, record, cert_b64)
         _retire_builder(root, azure, record,
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
@@ -312,6 +339,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
         except Exception as deallocation_error:
             state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
             _log("Builder deallocation is unresolved; inspect the exact builder group.")
+        try:
+            _deallocate_failed_cvm(root, azure, record)
+        except Exception as deallocation_error:
+            state.record_error(root, record, f"CVM deallocation unresolved: {deallocation_error}")
         _log("Inspect the exact owned groups before another recovery or cleanup.")
         raise
 

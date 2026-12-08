@@ -261,11 +261,12 @@ resources without this run's ownership tags.
 
 If the builder build outlives the SSH connection, use
 `.venv/bin/hashbox resume RUN_ID` after inspecting `status`. Resume is
-limited to saved builder, signing and image staging phases. It checks ownership before starting a
-deallocated builder, verifies the saved source, and restarts an interrupted
-Guix build only when no build or VHD is present. It never repeats an uncertain
-Gallery PUT. A lost image group, staging deployment or Blob role reply is
-recovered only by reading back the exact owned resource and saved request.
+limited to saved builder, signing, image staging, Blob and Gallery publication
+phases. It checks ownership before starting a deallocated builder and verifies
+the saved source. A missing build restarts only when no VHD exists. An
+uncertain Blob upload is read back in full; an uncertain Gallery PUT is never
+repeated. Image group, staging deployment, Blob role and Gallery recovery
+check exact IDs, ownership and saved request bodies before continuing.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.
 Resume rejects source archives from before operator-local signing before

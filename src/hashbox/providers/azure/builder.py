@@ -185,6 +185,9 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
     unsigned_size = int(remote.run(["stat", "-c", "%s", unsigned_remote], timeout=60))
     _require(0 < unsigned_size <= 64 * 1024 * 1024, "unsigned EFI entry exceeds its source bound")
     unsigned_sha = remote.run(["sha256sum", unsigned_remote], timeout=60).split()[0]
+    saved_unsigned = record["artifacts"].get("unsigned_efi_sha256")
+    _require(saved_unsigned is None or saved_unsigned == unsigned_sha,
+             "resumed unsigned EFI differs from this run's earlier signing checkpoint")
     directory = state.run_path(root, record["run_id"])
     with tempfile.TemporaryDirectory(prefix="sign-", dir=directory) as temporary:
         unsigned = Path(temporary) / "unsigned.efi"
@@ -237,24 +240,47 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
 
 
 def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder: bool) -> None:
-    _log("Removing the temporary builder Blob role...")
+    """Retire the exact builder after Gallery readback, including lost replies."""
+    incoming_phase = record["phase"]
     assignment = record["resources"].get("blob_role_assignment_id")
     if assignment:
-        state.advance(root, record, "blob-role-delete-submitted")
-        azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+        storage_id = record["resources"]["storage_account_id"]
+        principal = record["resources"]["builder_principal_id"]
+        roles = azure.json("role", "assignment", "list", "--scope", storage_id,
+                           "--assignee-object-id", principal,
+                           "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+        _require(isinstance(roles, list), "builder Blob role readback is invalid")
+        matching = [item for item in roles if item.get("id", "").casefold() == assignment.casefold() and
+                    item.get("scope", "").casefold() == storage_id.casefold() and
+                    item.get("principalId", "").casefold() == principal.casefold() and
+                    item.get("roleDefinitionId", "").casefold().endswith(
+                        "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
+        _require(len(matching) <= 1, "builder Blob role readback is ambiguous")
+        if matching:
+            _log("Removing the temporary builder Blob role...")
+            state.advance(root, record, "blob-role-delete-submitted")
+            azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+        else:
+            _require(incoming_phase == "blob-role-delete-submitted",
+                     "builder Blob role disappeared before its deletion checkpoint")
         record["resources"].pop("blob_role_assignment_id", None)
         state.advance(root, record, "blob-role-deleted")
     group = record["groups"]["builder"]["name"]
-    _group_readback(azure, record, "builder")
     if delete_builder:
         _require(not record.get("builder_owner_run_id"), "a borrowed builder belongs to its original run")
-        state.advance(root, record, "builder-delete-submitted")
-        azure.group_delete(group)
-        azure.group_wait_deleted(group)
-        _require(not azure.group_exists(group), "builder group still exists after deletion")
+        if azure.group_exists(group):
+            _group_readback(azure, record, "builder")
+            state.advance(root, record, "builder-delete-submitted")
+            azure.group_delete(group)
+            azure.group_wait_deleted(group)
+            _require(not azure.group_exists(group), "builder group still exists after deletion")
+        else:
+            _require(incoming_phase in {"builder-delete-submitted", "builder-retired"},
+                     "builder group disappeared before its deletion checkpoint")
         record["groups"]["builder"]["deleted"] = True
         state.advance(root, record, "builder-retired")
         return
+    _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"]
     expected_id = record["groups"]["builder"]["id"] + "/providers/Microsoft.Compute/virtualMachines/" + name
     vm = azure.json("vm", "show", "--resource-group", group, "--name", name, timeout=90)
