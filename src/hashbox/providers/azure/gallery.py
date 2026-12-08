@@ -230,7 +230,25 @@ def _wait_version(azure: AzureCLI, version_id: str) -> None:
     raise DemoError("Gallery version did not finish within 90 minutes")
 
 
-def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
+
+def _read_image_deployment(root: Path, azure: AzureCLI, record: dict,
+                           label: str, parameters: dict) -> None:
+    """Reconcile an already submitted Gallery ARM request by exact readback."""
+    path = state.run_path(root, record["run_id"]) / f"{label}.parameters.json"
+    _require(path.is_file(), f"saved {label} ARM request is missing")
+    saved = json.loads(path.read_text(encoding="utf-8"))["parameters"]
+    _require(saved == {key: {"value": value} for key, value in parameters.items()},
+             f"saved {label} ARM request differs from this run")
+    response = azure.json("deployment", "group", "show", "--resource-group",
+                          record["groups"]["image"]["name"], "--name",
+                          f"hbx-{label}-{record['run_id']}")
+    properties = response.get("properties") or {}
+    _require(properties.get("parameters") == saved and
+             properties.get("provisioningState") == "Succeeded",
+             f"submitted {label} ARM deployment has not succeeded")
+
+
+def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str, *, resume: str | None = None) -> None:
     group = record["groups"]["image"]["name"]
     run_id = record["run_id"]
     gallery = f"HbxDemo{run_id}"
@@ -239,9 +257,23 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
     tags = {"hashbox_demo_run": run_id, "hashbox_demo_role": "image"}
     common = {"galleryName": gallery, "location": record["location"], "resourceTags": tags}
     _log("Creating the run-owned Compute Gallery and image definition...")
-    _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json", common)
-    _deployment(root, azure, record, "image", "definition", "infra/providers/azure/cvm/gallery-definition.arm.json",
-                {**common, "imageDefinitionName": definition})
+    if resume in {"gallery-submitted", "definition-submitted"}:
+        _read_image_deployment(root, azure, record, "gallery", common)
+    else:
+        _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json", common)
+    gallery_readback = azure.json("sig", "show", "--resource-group", group, "--gallery-name", gallery)
+    _require(gallery_readback.get("id", "").casefold() ==
+             (record["groups"]["image"]["id"] +
+              f"/providers/Microsoft.Compute/galleries/{gallery}").casefold() and
+             (gallery_readback.get("tags") or {}).get("hashbox_demo_run") == run_id and
+             (gallery_readback.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "Gallery ID or ownership differs")
+    definition_parameters = {**common, "imageDefinitionName": definition}
+    if resume == "definition-submitted":
+        _read_image_deployment(root, azure, record, "definition", definition_parameters)
+    else:
+        _deployment(root, azure, record, "image", "definition", "infra/providers/azure/cvm/gallery-definition.arm.json",
+                    definition_parameters)
     image = azure.json("sig", "image-definition", "show", "--resource-group", group,
                        "--gallery-name", gallery, "--gallery-image-definition", definition)
     expected_image_id = (record["groups"]["image"]["id"] +

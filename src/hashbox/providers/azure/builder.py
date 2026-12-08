@@ -307,6 +307,30 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
     _log(f"Builder {group} retained deallocated; disk and public IP still cost money.")
 
 
+
+def _builder_retirement_readback(azure: AzureCLI, record: dict) -> None:
+    """Before CVM recovery, verify the builder no longer holds Blob access or compute."""
+    _require(not record["resources"].get("blob_role_assignment_id"),
+             "temporary builder Blob role is still recorded")
+    group = record["groups"]["builder"]
+    if record.get("builder_disposition", "delete") == "delete":
+        _require(group.get("deleted") is True and not azure.group_exists(group["name"]),
+                 "deleted builder group reappeared or deletion was not verified")
+        return
+    _group_readback(azure, record, "builder")
+    vm_name = record["resources"]["builder_vm_name"]
+    vm = azure.json("vm", "show", "--resource-group", group["name"], "--name", vm_name)
+    _require(vm.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Compute/virtualMachines/" + vm_name).casefold() and
+             (vm.get("tags") or {}).get("hashbox_demo_run") == _owner(record) and
+             (vm.get("tags") or {}).get("hashbox_demo_role") == "builder",
+             "retained builder identity differs before CVM recovery")
+    view = azure.json("vm", "get-instance-view", "--resource-group", group["name"],
+                      "--name", vm_name, timeout=90)
+    _require("PowerState/deallocated" in power_codes(view),
+             "retained builder is not deallocated before CVM recovery")
+
+
 def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> None:
     group = record["groups"]["builder"]["name"]
     if not azure.group_exists(group):

@@ -23,10 +23,11 @@ from .admission import _account_preflight, _absent_groups, _retail_vm_hourly, av
 from .arm_templates import verify as verify_arm_templates
 from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder,
                       _ensure_builder_running, _finish_existing_build,
-                      _refresh_builder_ssh_rule, _retire_builder, _reusable_builder,
+                      _refresh_builder_ssh_rule, _retire_builder, _builder_retirement_readback,
+                      _reusable_builder,
                       _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
 from .cli import AzureCLI, power_codes
-from .cvm import _deallocate_failed_cvm, _deploy_cvm, attestor_status
+from .cvm import _deallocate_failed_cvm, _deploy_cvm, _resume_cvm, attestor_status
 from .errors import DemoError, _log, _require
 from .gallery import (_gallery, _grant_builder_blob, _recover_builder_blob_role,
                       _recover_gallery, _recover_staging, _stage_blob, _staging)
@@ -182,10 +183,13 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "signed-vhd-ready", "image-group-create-submitted",
                                  "image-group-created", "staging-submitted", "staging-created",
                                  "blob-role-create-submitted", "blob-upload-submitted", "blob-verified",
+                                 "gallery-submitted", "definition-submitted",
                                  "gallery-version-put-submitted", "gallery-version-provisioned",
                                  "gallery-api-checked", "blob-role-delete-submitted",
                                  "blob-role-deleted", "builder-deallocate-submitted",
-                                 "builder-retained", "builder-delete-submitted", "builder-retired"},
+                                 "builder-retained", "builder-delete-submitted", "builder-retired",
+                                 "cvm-group-create-submitted", "cvm-group-created", "cvm-submitted",
+                                 "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -222,20 +226,34 @@ def _resume_locked(root: Path, run_id: str) -> str:
     _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
              "Azure CLI did not return this run's subscription")
     try:
+        cvm_phases = {"cvm-group-create-submitted", "cvm-group-created", "cvm-submitted",
+                      "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"}
         published_phases = {"gallery-version-put-submitted", "gallery-version-provisioned",
                             "gallery-api-checked", "blob-role-delete-submitted",
                             "blob-role-deleted", "builder-deallocate-submitted",
-                            "builder-retained", "builder-delete-submitted", "builder-retired"}
+                            "builder-retained", "builder-delete-submitted", "builder-retired"} | cvm_phases
         if previous_phase in published_phases:
             # The Blob was fully verified before the conditional Gallery PUT.
             # No builder restart or repeated upload is needed from this point.
-            _account_preflight(azure, profile, builder_required=False)
+            if previous_phase not in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
+                                      "guest-secure-boot-verified"}:
+                _account_preflight(azure, profile, builder_required=False)
             _group_readback(azure, record, "image")
             _recover_gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"))
-            _retire_builder(root, azure, record,
-                            delete_builder=record.get("builder_disposition", "delete") == "delete")
-            _create_group(root, azure, record, "cvm")
-            _deploy_cvm(root, profile, azure, record)
+            if previous_phase in cvm_phases:
+                _builder_retirement_readback(azure, record)
+                _group_readback(azure, record, "cvm")
+                if previous_phase == "cvm-group-create-submitted":
+                    state.advance(root, record, "cvm-group-created")
+            else:
+                _retire_builder(root, azure, record,
+                                delete_builder=record.get("builder_disposition", "delete") == "delete")
+                _create_group(root, azure, record, "cvm")
+            if previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
+                                  "guest-secure-boot-verified"}:
+                _resume_cvm(root, profile, azure, record)
+            else:
+                _deploy_cvm(root, profile, azure, record)
             _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
             return run_id
         profile = _account_preflight(azure, profile)
@@ -317,11 +335,14 @@ def _resume_locked(root: Path, run_id: str) -> str:
                      metadata.get("uefi_db_certificate_sha256"), "UEFI DB certificate differs")
             _require(metadata.get("uefi_db_certificate_sha256") == cert_sha,
                      "resumed VHD certificate differs from local signer")
-        if previous_phase in {"blob-upload-submitted", "blob-verified"}:
+        if previous_phase in {"blob-upload-submitted", "blob-verified",
+                              "gallery-submitted", "definition-submitted"}:
             _stage_blob(root, profile, record, upload=False)
         else:
             _stage_blob(root, profile, record)
-        _gallery(root, azure, record, cert_b64)
+        _gallery(root, azure, record, cert_b64,
+                 resume=previous_phase if previous_phase in {"gallery-submitted",
+                                                    "definition-submitted"} else None)
         _retire_builder(root, azure, record,
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
         _create_group(root, azure, record, "cvm")

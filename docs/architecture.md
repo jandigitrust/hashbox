@@ -2,7 +2,7 @@
 
 The checkout launcher `bin/hashbox` and virtual-environment launcher
 `.venv/bin/hashbox` enter the Python CLI in `src/hashbox/cli/`. The supported
-commands are read-only `regions` and `list`, `run`, bounded build and Azure publication `resume`,
+commands are read-only `regions` and `list`, `run`, bounded build, Azure publication and CVM `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
 and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
 source artifact; `attestor status` refreshes one guest's collector readback.

@@ -147,6 +147,27 @@ print(json.dumps({'run_id': run_id, 'archive_sha256': digest.hexdigest(),
 """
 
 
+def _cvm_parameters(profile: AzureProfile, record: dict, vm: str) -> dict:
+    tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "cvm",
+            "hashbox_demo_instance": vm}
+    cloud_config = (
+        "#cloud-config\n"
+        "write_files:\n"
+        "  - path: /var/lib/hashbox/run-id\n"
+        "    permissions: '0644'\n"
+        f"    content: '{record['run_id']}'\n"
+        "runcmd:\n"
+        "  - [sh, -c, 'cat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0']\n"
+    )
+    custom_data = base64.b64encode(cloud_config.encode()).decode()
+    return {
+        "vmName": vm, "location": record["location"], "vmSize": profile.cvm_size,
+        "imageVersionId": record["resources"]["gallery_version_id"],
+        "sshPublicKey": profile.ssh_public_key, "sshSourceCidr": profile.ssh_source_cidr,
+        "customData": custom_data, "resourceTags": tags,
+    }
+
+
 def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict,
                 vm_name: str | None = None, deployment_label: str = "cvm") -> None:
     attestor_image = record["artifacts"].get("attestor_oci")
@@ -160,30 +181,39 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     if vm_name is None:
         record["resources"]["cvm_name"] = vm
     instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
-    tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "cvm",
-            "hashbox_demo_instance": vm}
-    cloud_config = (
-        "#cloud-config\n"
-        "write_files:\n"
-        "  - path: /var/lib/hashbox/run-id\n"
-        "    permissions: '0644'\n"
-        f"    content: '{record['run_id']}'\n"
-        "runcmd:\n"
-        "  - [sh, -c, 'cat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0']\n"
-    )
-    custom_data = base64.b64encode(cloud_config.encode()).decode()
     _log("Deploying one Secure Boot Confidential VM from the exact Gallery version...")
     instance["status"] = "deployment-submitted"
     state.save(root, record)
     response = _deployment(root, azure, record, "cvm", deployment_label,
                            "infra/providers/azure/deployment/cvm.arm.json",
-                           {
-                               "vmName": vm, "location": record["location"], "vmSize": profile.cvm_size,
-                               "imageVersionId": record["resources"]["gallery_version_id"],
-                               "sshPublicKey": profile.ssh_public_key,
-                               "sshSourceCidr": profile.ssh_source_cidr,
-                               "customData": custom_data, "resourceTags": tags,
-                           }, timeout=3600)
+                           _cvm_parameters(profile, record, vm), timeout=3600)
+    _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
+
+
+def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict) -> None:
+    """Read back the submitted CVM deployment and rerun guest verification."""
+    _group_readback(azure, record, "cvm")
+    vm = record["resources"]["cvm_name"]
+    path = state.run_path(root, record["run_id"]) / "cvm.parameters.json"
+    _require(path.is_file(), "saved CVM deployment request is missing")
+    saved = json.loads(path.read_text(encoding="utf-8"))["parameters"]
+    expected = _cvm_parameters(profile, record, vm)
+    _require(saved == {key: {"value": value} for key, value in expected.items()},
+             "saved CVM deployment parameters differ")
+    response = azure.json("deployment", "group", "show", "--resource-group",
+                          record["groups"]["cvm"]["name"], "--name",
+                          f"hbx-cvm-{record['run_id']}", timeout=120)
+    properties = response.get("properties") or {}
+    _require(properties.get("parameters") == saved and
+             properties.get("provisioningState") == "Succeeded",
+             "CVM deployment is not yet succeeded; inspect before resuming")
+    instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
+    _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
+
+
+def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
+                           record: dict, vm: str, instance: dict, response: dict) -> None:
+    group = record["groups"]["cvm"]["name"]
     outputs = response["properties"].get("outputs") or {}
     vm_id = outputs.get("vmId", {}).get("value")
     ip = outputs.get("publicIpAddress", {}).get("value")
@@ -196,6 +226,7 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     _require(observed.get("id", "").casefold() == vm_id.casefold() and
              (observed.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
              (observed.get("tags") or {}).get("hashbox_demo_role") == "cvm" and
+             (observed.get("tags") or {}).get("hashbox_demo_instance") == vm and
              (observed.get("hardwareProfile") or {}).get("vmSize") == profile.cvm_size,
              "CVM readback ID, ownership or size differs")
     security = observed.get("securityProfile") or {}
@@ -215,7 +246,9 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     pip = azure.json("network", "public-ip", "show", "--ids", pip_id, timeout=120)
     _require(pip.get("id", "").casefold() == pip_id.casefold() and
              pip.get("ipAddress") == ip and
-             (pip.get("tags") or {}).get("hashbox_demo_run") == record["run_id"],
+             (pip.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
+             (pip.get("tags") or {}).get("hashbox_demo_role") == "cvm" and
+             (pip.get("tags") or {}).get("hashbox_demo_instance") == vm,
              "CVM public IP address or ownership differs")
     azure_readback = {
         "checked_at": state.utc_now(), "vm_id": vm_id, "public_ip_id": pip_id,
@@ -231,6 +264,11 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
         record["resources"].update(cvm_id=vm_id, cvm_public_ip=ip)
         record["cvm_azure_readback"] = azure_readback
     state.advance(root, record, "cvm-created")
+    view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", vm, timeout=90)
+    if "PowerState/deallocated" in power_codes(view):
+        state.advance(root, record, "cvm-start-submitted")
+        azure.call("vm", "start", "--resource-group", group, "--name", vm,
+                   "--no-wait", timeout=120)
     for attempt in range(30):
         view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", vm, timeout=90)
         codes = power_codes(view)

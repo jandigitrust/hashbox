@@ -98,8 +98,8 @@ the Guix store remains cached. `--fresh-builder` bypasses reuse;
 never deletes the original builder.
 
 `resume` covers saved builder build, signing, image staging, Blob upload,
-Gallery publication and builder retirement phases from an archive that
-supports operator-local signing. It verifies the saved archive and
+Gallery publication, builder retirement and CVM deployment phases from an
+archive that supports operator-local signing. It verifies the saved archive and
 remote source before continuing. It starts an exact owned deallocated builder
 and can restart an interrupted Guix build only when no process or VHD remains,
 with a bounded attempt count. A signing retry replaces only that run's own
@@ -108,7 +108,10 @@ resumed through this path. Image group, staging deployment and Blob role
 recovery reads back exact ownership and saved parameters without replaying an
 uncertain write. A completed Page Blob is downloaded and hashed again; a
 submitted Gallery PUT is read back against the saved request and is never
-replayed. `status` reads current Azure facts. `cleanup` checks exact group IDs
+replayed. A missing or incomplete resource after an uncertain submission
+requires `status`, explicit cleanup and a fresh run. A resumed CVM must match
+the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
+`status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.
 Owner-only run records and request bodies remain under `.local/`.
 
