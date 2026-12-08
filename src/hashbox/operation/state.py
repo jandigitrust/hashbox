@@ -167,7 +167,8 @@ def retained_builders(project: Path, subscription_id: str, location: str,
         # before staging, with no temporary Blob role or image/CVM group.
         failed_before_staging = (
             record.get("phase") in {"base-vhd-built", "unsigned-entry-prepare-submitted",
-                                    "unsigned-entry-downloaded", "signed-entry-upload-submitted"} and
+                                    "unsigned-entry-downloaded", "signed-entry-upload-submitted",
+                                    "signed-vhd-ready"} and
             bool(record.get("errors")) and
             record.get("builder_failure_deallocation") == "verified" and
             not resources.get("blob_role_assignment_id") and

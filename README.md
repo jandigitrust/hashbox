@@ -124,8 +124,18 @@ same identity for later runs if you want them to use the same certificate.
 umask 077
 mkdir -p "$HOME/.config/hashbox/secure-boot"
 chmod 700 "$HOME/.config/hashbox/secure-boot"
-if [ ! -e "$HOME/.config/hashbox/secure-boot/db.key" ] &&
-   [ ! -e "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+if [ -e "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+   [ -e "$HOME/.config/hashbox/secure-boot/db.pem" ] ||
+   [ -L "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+   [ -L "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+  if [ ! -f "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+     [ ! -f "$HOME/.config/hashbox/secure-boot/db.pem" ] ||
+     [ -L "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+     [ -L "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+    echo 'Secure Boot key/certificate pair is incomplete; inspect it before retrying.' >&2
+    exit 1
+  fi
+else
   openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
     -keyout "$HOME/.config/hashbox/secure-boot/db.key" \
     -out "$HOME/.config/hashbox/secure-boot/db.pem" \
@@ -210,7 +220,9 @@ bodies go under `.local/demo-runs/` and are excluded from source archives. The
 run transfers only the bounded unsigned EFI/UKI from builder to operator,
 signs it locally, returns the signed entry and public certificate, then derives
 the signed VHD on builder. The private key never leaves the local machine.
-The builder is trusted to produce the intended EFI/UKI in this path. Transfer
+Only a freshly encoded public certificate is uploaded, even if the local PEM
+file contains other blocks. The builder is trusted to produce the intended
+EFI/UKI in this path. Transfer
 hashes and a local signature do not independently prove its build provenance;
 an independently reproduced EFI/UKI or authenticated build attestation would
 be required to defend against a compromised builder.

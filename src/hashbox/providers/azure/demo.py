@@ -134,8 +134,8 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         _staging(root, azure, record)
         _grant_builder_blob(root, azure, record)
         _stage_blob(root, profile, record)
-        _retire_builder(root, azure, record, delete_builder=delete_builder)
         _gallery(root, azure, record, cert_b64)
+        _retire_builder(root, azure, record, delete_builder=delete_builder)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
@@ -176,7 +176,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
     _require(record["phase"] in {"source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
-                                 "unsigned-entry-downloaded", "signed-entry-upload-submitted"},
+                                 "unsigned-entry-downloaded", "signed-entry-upload-submitted",
+                                 "signed-vhd-ready"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -252,15 +253,15 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _finish_existing_build(root, record, remote)
             state.advance(root, record, "base-vhd-built")
             _log("Existing Guix build produced a verified base VHD; continuing Secure Boot signing...")
-            metadata, cert_b64 = _sign_base_vhd(root, profile, record, remote, digest,
-                                                  restart=previous_phase in {
-                                                      "unsigned-entry-prepare-submitted",
-                                                      "unsigned-entry-downloaded",
-                                                      "signed-entry-upload-submitted"})
+            metadata, cert_b64 = _sign_base_vhd(root, profile, record, remote, digest)
             _create_group(root, azure, record, "image")
             _staging(root, azure, record)
             _grant_builder_blob(root, azure, record)
         else:
+            if previous_phase == "signed-vhd-ready":
+                _create_group(root, azure, record, "image")
+                _staging(root, azure, record)
+                _grant_builder_blob(root, azure, record)
             _group_readback(azure, record, "image")
             metadata = record["artifacts"]
             _require(metadata.get("schema") == "hashbox.demo-secure-boot/v1" and
@@ -275,9 +276,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _require(metadata.get("uefi_db_certificate_sha256") == cert_sha,
                      "resumed VHD certificate differs from local signer")
         _stage_blob(root, profile, record)
+        _gallery(root, azure, record, cert_b64)
         _retire_builder(root, azure, record,
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
-        _gallery(root, azure, record, cert_b64)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")

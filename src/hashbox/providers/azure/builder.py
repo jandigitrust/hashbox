@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -160,7 +161,7 @@ def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None
 
 
 def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: RemoteSSH,
-                   remote_sha: str, *, restart: bool = False) -> tuple[dict, str]:
+                   remote_sha: str) -> tuple[dict, str]:
     workdir = _workdir(record)
     base = f"{workdir}/dist/HashBox-azure-gen2-x86_64.vhd"
     _log("Transferring the unsigned EFI entry for local signing; the VHD stays on the builder...")
@@ -173,9 +174,8 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
     _require(record["resources"].get("secure_boot_certificate_sha256") == cert_sha,
              "Secure Boot certificate differs from the saved run")
     state.advance(root, record, "unsigned-entry-prepare-submitted")
-    if restart:
-        # Only the current run's signing scratch and uncommitted derived output.
-        remote.run(["rm", "-rf", "--", signing_dir, signed_output], timeout=120)
+    # A retry replaces only this run's scratch and uncommitted derived output.
+    remote.run(["rm", "-rf", "--", signing_dir, signed_output], timeout=120)
     remote.run(["mkdir", "-m", "700", signing_dir], timeout=60)
     extract = (f"cd {workdir} && ./backends/guix/guix.sh shell --pure "
                f"-m backends/guix/manifests/secure-boot-tools.scm -- "
@@ -200,7 +200,9 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
         record["artifacts"]["signed_efi_sha256"] = signed_sha
         state.advance(root, record, "signed-entry-upload-submitted")
         remote.transfer(signed, signed_remote, timeout=300)
-        remote.transfer(profile.secure_boot_certificate, certificate_remote, timeout=60)
+        public_certificate = Path(temporary) / "certificate.pem"
+        public_certificate.write_text(ssl.DER_cert_to_PEM_cert(local_der), encoding="ascii")
+        remote.transfer(public_certificate, certificate_remote, timeout=60)
     _require(remote.run(["sha256sum", signed_remote], timeout=60).split()[0] == signed_sha,
              "builder signed EFI entry differs from the locally signed file")
     _log("Embedding the locally signed EFI entry in the builder VHD...")

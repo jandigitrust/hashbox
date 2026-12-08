@@ -23,19 +23,23 @@ for prerequisites.
 | --- | --- |
 | `admission.py` | Account, provider, region, quota and retail price reads. |
 | `resources.py` | Exact group ownership and bounded ARM deployments for staging, Gallery parent, definition and CVM. |
-| `builder.py` | OpenTofu builder, pinned SSH Guix build, Secure Boot signing, bounded retained-builder restart and retirement. |
+| `builder.py` | OpenTofu builder, pinned SSH Guix build, bounded EFI transfer, VHD derivation, retained-builder restart and retirement. |
 | `gallery.py` | Private Page Blob upload/readback and one conditional REST Gallery version publication. |
 | `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db, TPM and managed Attestor OCI proof, failure deallocation. |
 | `instances.py` | Run-owned CVM inventory, extra-instance admission, exact resource deletion and CVM group deletion. |
 | `cli.py` | Bounded Azure CLI calls and instance power-code parsing. |
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |
+| `src/hashbox/build/signing.py` | Operator-local Secure Boot key validation and EFI signing. |
 | `src/hashbox/source/attestor.py` | Exact Attestor source pin, upstream advisory, verified source fetch and OCI archive identity. |
 
-The builder receives a bounded, history-free source archive. It builds a
-Guix Azure Gen2 VHD, then signs the default EFI entry using a disposable
-tmpfs key. Only the public certificate leaves signing. The builder identity
-uploads the signed VHD as a private Page Blob and downloads it for a full
-SHA-256 readback.
+The builder receives a bounded, history-free source archive and builds a Guix
+Azure Gen2 VHD. The bounded unsigned EFI/UKI travels to the operator machine,
+where it is signed with an owner-only private key outside the checkout. Only
+the signed entry and a freshly encoded public certificate return to the builder;
+the large VHD stays there. Transfer hashes prove byte identity, while the
+operator trusts the builder to produce the intended EFI/UKI. The builder
+derives the signed VHD, uploads it as a private Page Blob and downloads it for
+a full SHA-256 readback.
 
 The Gallery and image definition use ARM templates. Version publication saves
 the Compute REST body and its SHA-256, records
