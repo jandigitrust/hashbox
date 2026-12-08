@@ -189,7 +189,7 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
     with tempfile.TemporaryDirectory(prefix="sign-", dir=directory) as temporary:
         unsigned = Path(temporary) / "unsigned.efi"
         signed = Path(temporary) / "signed.efi"
-        remote.transfer(unsigned_remote, unsigned, download=True, timeout=300)
+        remote.download_bounded(unsigned_remote, unsigned, maximum=unsigned_size, timeout=300)
         _require(unsigned.stat().st_size == unsigned_size and
                  hashlib.sha256(unsigned.read_bytes()).hexdigest() == unsigned_sha,
                  "transferred unsigned EFI entry differs from builder")

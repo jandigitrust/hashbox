@@ -17,13 +17,13 @@ Run the controller from a macOS or Linux machine with:
   checked-in lock file;
 - Git, for cloning this checkout and checking the selected Attestor source;
 - OpenSSH client tools: `ssh`, `scp`, `ssh-keygen` and `ssh-keyscan`;
-- OpenSSL and either local `sbsign` or Docker for signing a bounded EFI entry;
+- OpenSSL and Docker for signing a bounded EFI entry in an isolated container;
 - outbound HTTPS to Azure, the Azure retail-price API and the OpenTofu provider
   registry, plus SSH access to the builder and CVM public IPs on port 22.
 
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
-own Azure CLI session. On macOS, Docker builds the signer (reusing its local build cache) from a pinned Ubuntu
+own Azure CLI session. Docker builds the signer (reusing its local build cache) from a pinned Ubuntu
 image and SHA-256-checked `sbsigntool` package, then runs it without network
 access while the private key is mounted read-only;
 neither the Guix image nor the Linux kernel is built locally. A local OCI
@@ -53,7 +53,7 @@ a region reported ready can still reject a deployment.
 **This run creates billable Azure resources.** The builder is retained
 deallocated by default so the next compatible run can reuse its Guix store.
 Its disk and public IP remain billable. `--delete-builder` creates a fresh
-builder and removes it after Blob staging, before Gallery publication;
+builder and removes it after Gallery publication;
 `--fresh-builder` creates a new
 retained builder. The image and CVM groups remain until explicit cleanup. Each
 extra instance adds a VM, disk, public IP and network resources. Disks,
