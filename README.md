@@ -119,8 +119,11 @@ chmod 600 "$HOME/.ssh/hashbox-demo" .local/profiles/dev.toml
 ```
 
 Create a separate Secure Boot signing identity on your local machine. Keep
-`db.key` outside the checkout; its private bytes never go to Azure. Keep the
-same identity for later runs if you want them to use the same certificate.
+`db.key` outside the checkout. The archive filter rejects the configured key
+and common encodings, but cannot detect arbitrary split or transformed copies.
+Before each run, check that the source contains no private-key material: source
+files are uploaded to the Azure builder. Keep the same identity for later runs
+if you want them to use the same certificate.
 
 ```sh
 umask 077
@@ -227,7 +230,9 @@ run transfers only the bounded unsigned EFI/UKI from builder to operator,
 checks its digest and signs its bounded Authenticode content locally,
 verifies the final entry against the original, returns it with the public
 certificate, then derives
-the signed VHD on builder. The private key never leaves the local machine.
+the signed VHD on builder. The signing command uses the key file only locally;
+source files are uploaded to the builder, so the operator must ensure they do
+not contain the key in plain, encoded, split or transformed form.
 Only a freshly encoded public certificate is uploaded, even if the local PEM
 file contains other blocks. The builder is trusted to produce the intended
 EFI/UKI in this path. Transfer

@@ -126,8 +126,10 @@ Owner-only run records and request bodies remain under `.local/`.
 ## Fresh-run steps
 
 1. Resolve the explicit profile, Azure subscription, providers, region, VM
-   sizes, vCPU quota, current retail compute prices and SSH key pair. Capture
-   a bounded history-free source archive and reserve three fresh group names.
+   sizes, vCPU quota, current retail compute prices and SSH key pair. Check
+   that source contains no encoded, split or transformed signing-key material;
+   the archive filter cannot prove this. Capture a bounded history-free source
+   archive and reserve three fresh group names.
 2. Reuse an exact compatible builder or create a new one with OpenTofu. Pin
    its SSH host key, upload the
    exact archive, install Guix and Azure CLI, build the pinned Attestor OCI

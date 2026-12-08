@@ -117,8 +117,8 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
                         if key_info and ((metadata.st_dev, metadata.st_ino) ==
                                          (key_info.st_dev, key_info.st_ino) or key_bytes in content):
                             raise SourceError(f"source contains the Secure Boot private key: {relative}")
-                        # The builder needs source text, not packaged binary or credentials.
-                        # This also excludes a DER key or a re-encoded PEM key.
+                        # Reject known key forms in source text. Arbitrarily split or
+                        # transformed secrets require an operator source review.
                         try:
                             content.decode("utf-8")
                         except UnicodeDecodeError as error:
