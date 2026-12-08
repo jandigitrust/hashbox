@@ -276,6 +276,10 @@ Resume can finish a confirmed retirement and Gallery setup without restarting
 the builder. A failed run also revokes its temporary Blob grant. If that happens
 before the Blob is fully verified, clean up that run and start a new one;
 cleanup removes that run's builder group along with its other owned groups.
+Resume rejects unsupported saved source or certificate identity using local
+checks before contacting Azure. Once the signed VHD is ready, later recovery
+checks the public certificate against the saved digest without opening the
+private signing key.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.
 Resume rejects source archives from before operator-local signing before

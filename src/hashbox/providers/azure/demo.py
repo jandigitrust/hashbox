@@ -44,6 +44,10 @@ RETIREMENT_PHASES = {"blob-role-delete-submitted", "blob-role-deleted",
 PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"gallery-submitted", "definition-submitted"}
 PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
                            "gallery-api-checked"} | RETIREMENT_PHASES | CVM_RESUME_PHASES
+SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted",
+                         "builder-ready", "resume-builder-wait", "base-vhd-built",
+                         "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
+                         "signed-entry-upload-submitted"}
 
 
 def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -201,7 +205,7 @@ def resume(root: Path, run_id: str) -> str:
 
 
 def _resume_locked(root: Path, run_id: str) -> str:
-    """Resume an already-running builder after operator transport loss."""
+    """Resume saved build, signing, publication and CVM phases by exact readback."""
     os.umask(0o077)
     verify_arm_templates(root)
     advise_attestor(root, operation="builder resume")
@@ -222,7 +226,6 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
-    azure = AzureCLI(record["subscription_id"])
     try:
         profile = load_azure_profile(record["profile"], root)
         _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
@@ -231,22 +234,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
                  "resume profile subscription or VM sizes differ from saved run")
         _require(record["resources"].get("secure_boot_certificate_sha256"),
                  "saved run predates operator-local signing; start a fresh run")
-        cert_sha, cert_der = certificate_identity(profile, root)
+        cert_sha, cert_der = certificate_identity(
+            profile, root, require_private_key=previous_phase in SIGNING_RESUME_PHASES)
         _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
                  "resume Secure Boot certificate differs from saved run")
-    except (Exception, KeyboardInterrupt) as error:
-        state.record_error(root, record, f"resume signing admission: {type(error).__name__}: {error}")
-        try:
-            account = azure.json("account", "show", timeout=60)
-            _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
-                     "Azure CLI subscription differs from the saved run")
-        except Exception as account_error:
-            state.record_error(root, record, f"cannot limit builder cost without Azure identity: {account_error}")
-            _log("Azure identity is unavailable or differs; restore the saved subscription, then inspect status and cleanup to stop owned compute.")
-            raise
-        _limit_failed_run(root, azure, record)
-        raise
-    try:
         profile = replace(profile, location=record["location"])
         archive = state.run_path(root, run_id) / "source.tar.gz"
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -266,6 +257,11 @@ def _resume_locked(root: Path, run_id: str) -> str:
         _require(saved_service in (None, service_sha), "saved managed service digest differs")
         record["artifacts"]["attestor_service_source_sha256"] = service_sha
         state.save(root, record)
+    except (Exception, KeyboardInterrupt) as error:
+        state.record_error(root, record, f"resume local admission: {type(error).__name__}: {error}")
+        raise
+    azure = AzureCLI(record["subscription_id"])
+    try:
         account = azure.json("account", "show", timeout=60)
         _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
                  "Azure CLI did not return this run's subscription")
@@ -349,10 +345,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
     try:
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
             _resume_builder_install(root, record, remote)
-        if previous_phase in {"source-on-builder", "builder-install-resume-submitted",
-                              "builder-ready", "resume-builder-wait", "base-vhd-built",
-                              "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
-                              "signed-entry-upload-submitted"}:
+        if previous_phase in SIGNING_RESUME_PHASES:
             state.advance(root, record, "resume-builder-wait")
             _finish_existing_build(root, record, remote)
             state.advance(root, record, "base-vhd-built")

@@ -32,12 +32,14 @@ def _openssl(*arguments: str, input: bytes | None = None) -> bytes:
     return result.stdout
 
 
-def certificate_identity(profile: AzureProfile, root: Path) -> tuple[str, bytes]:
+def certificate_identity(profile: AzureProfile, root: Path, *,
+                         require_private_key: bool = True) -> tuple[str, bytes]:
+    """Validate the public certificate, and the matching key when signing may recur."""
     key, certificate = profile.secure_boot_key, profile.secure_boot_certificate
-    if key is None or certificate is None:
+    if certificate is None or (require_private_key and key is None):
         raise SigningError("set secure_boot.private_key and secure_boot.certificate in the profile")
     checkout = root.resolve(strict=True)
-    for path in (key, certificate):
+    for path in ((key, certificate) if require_private_key else (certificate,)):
         try:
             if not path.is_absolute() or path.resolve(strict=True).is_relative_to(checkout):
                 raise SigningError("Secure Boot files must be absolute paths outside the checkout")
@@ -46,14 +48,15 @@ def certificate_identity(profile: AzureProfile, root: Path) -> tuple[str, bytes]
             raise SigningError("Secure Boot key or certificate is missing or inaccessible") from error
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise SigningError("Secure Boot file is missing, linked, or owned by another user")
-    if key.stat().st_mode & 0o077:
-        raise SigningError("Secure Boot private key must be readable only by its owner")
-    private_public = _openssl("pkey", "-in", str(key), "-passin", "pass:",
-                              "-pubout", "-outform", "DER")
-    certificate_public = _openssl("x509", "-in", str(certificate), "-pubkey", "-noout")
-    public = _openssl("pkey", "-pubin", "-outform", "DER", input=certificate_public)
-    if private_public != public:
-        raise SigningError("Secure Boot private key and certificate do not match")
+    if require_private_key:
+        if key.stat().st_mode & 0o077:
+            raise SigningError("Secure Boot private key must be readable only by its owner")
+        private_public = _openssl("pkey", "-in", str(key), "-passin", "pass:",
+                                  "-pubout", "-outform", "DER")
+        certificate_public = _openssl("x509", "-in", str(certificate), "-pubkey", "-noout")
+        public = _openssl("pkey", "-pubin", "-outform", "DER", input=certificate_public)
+        if private_public != public:
+            raise SigningError("Secure Boot private key and certificate do not match")
     details = _openssl("x509", "-in", str(certificate), "-text", "-noout").decode("utf-8")
     rsa = re.search(r"Public Key Algorithm: rsaEncryption\s+Public-Key: \((\d+) bit\)", details)
     if rsa is None or int(rsa.group(1)) < 3072:
