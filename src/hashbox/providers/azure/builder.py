@@ -240,7 +240,7 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
 
 
 def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder: bool) -> None:
-    """Retire the exact builder after Gallery readback, including lost replies."""
+    """Retire the exact builder after Blob readback, including lost replies."""
     incoming_phase = record["phase"]
     assignment = record["resources"].get("blob_role_assignment_id")
     if assignment:

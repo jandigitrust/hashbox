@@ -98,7 +98,7 @@ the Guix store remains cached. `--fresh-builder` bypasses reuse;
 never deletes the original builder.
 
 `resume` covers saved builder build, signing, image staging, Blob upload,
-Gallery publication, builder retirement and CVM deployment phases from an
+builder retirement, Gallery publication and CVM deployment phases from an
 archive that supports operator-local signing. It verifies the saved archive and
 remote source before continuing. It starts an exact owned deallocated builder
 and can restart an interrupted Guix build only when no process or VHD remains,
@@ -111,10 +111,11 @@ submitted Gallery PUT is read back against the saved request and is never
 replayed. A missing or incomplete resource after an uncertain submission
 requires `status`, explicit cleanup and a fresh run. Submitted VM start,
 deallocation and group/role deletion are not resent without confirmed readback.
-Failure handling revokes the exact temporary builder Blob grant; pre-publication
-resume after revocation requires cleanup and a fresh run; cleanup removes
-that run's builder group. A resumed CVM must match
-the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
+Failure handling revokes the exact temporary builder Blob grant; resume after
+revocation before full Blob verification requires cleanup and a fresh run.
+Once the Blob is verified, retirement and Gallery setup can resume without
+builder access. Cleanup removes that run's builder group. A resumed CVM must
+match the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
 `status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.
 Owner-only run records and request bodies remain under `.local/`.
@@ -137,7 +138,8 @@ Owner-only run records and request bodies remain under `.local/`.
    deriving the signed VHD. Record their SHA-256 values. The VHD stays on builder.
 4. Create the private image group and staging account. Give the builder only
    the temporary Blob role, upload the signed VHD as a Page Blob, download it
-   on the builder and match the full SHA-256 and size.
+   on the builder and match the full SHA-256 and size. Remove the temporary
+   Blob role and deallocate or delete the builder before Gallery publication.
 5. Create Gallery and image definition with their retained ARM templates.
    Confirm the definition’s exact ID, ownership and security feature. Save
    the version `1.0.0` REST request body and SHA-256 in the owner-only run
@@ -147,10 +149,9 @@ Owner-only run records and request bodies remain under `.local/`.
    tags, source Blob and UEFI settings. A missing `securityProfile` requires
    the guest proof; an explicitly different certificate blocks the run.
    An uncertain PUT reply is never retried automatically.
-7. Remove the temporary Blob role and deallocate the builder after publication.
-   By default it remains deallocated; `--delete-builder` removes a fresh builder
-   group instead. Create one owned CVM group, deploy the CVM from the exact
-   version, and verify Azure reports
+7. By default the builder remains deallocated; `--delete-builder` removes a
+   fresh builder group instead. Create one owned CVM group, deploy the CVM
+   from the exact version, and verify Azure reports
    `ConfidentialVM`, `VMGuestStateOnly`, Secure Boot, vTPM and running power.
    Pin the guest SSH key against Azure serial output and parse its UEFI db
    for the exact DER certificate SHA-256. Confirm Secure Boot and TPM 2.0.

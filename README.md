@@ -55,8 +55,8 @@ a region reported ready can still reject a deployment.
 **This run creates billable Azure resources.** The builder is retained
 deallocated by default so the next compatible run can reuse its Guix store.
 Its disk and public IP remain billable. `--delete-builder` creates a fresh
-builder and removes it after Gallery publication;
-`--fresh-builder` creates a new
+builder and removes it after the staged Blob is verified, before Gallery
+publication; `--fresh-builder` creates a new
 retained builder. The image and CVM groups remain until explicit cleanup. Each
 extra instance adds a VM, disk, public IP and network resources. Disks,
 public IPs, Blob storage, Gallery replicas and transfer can add to the VM
@@ -270,8 +270,11 @@ check exact IDs, ownership and saved request bodies before continuing. An
 unconfirmed or incomplete resource is not blindly overwritten: inspect
 `status`, use `cleanup` for the owned groups, then start a fresh run. A
 submitted start, deallocate or delete is not resent while its result remains
-unconfirmed. A failed run revokes its temporary builder Blob grant. If that
-happens before Gallery publication, clean up that run and start a new one;
+unconfirmed. The builder's temporary Blob grant is removed and its VM is
+deallocated or deleted after full Blob readback, before Gallery publication.
+Resume can finish a confirmed retirement and Gallery setup without restarting
+the builder. A failed run also revokes its temporary Blob grant. If that happens
+before the Blob is fully verified, clean up that run and start a new one;
 cleanup removes that run's builder group along with its other owned groups.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.

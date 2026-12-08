@@ -38,10 +38,12 @@ from .resources import _create_group, _group_readback
 
 CVM_RESUME_PHASES = {"cvm-group-create-submitted", "cvm-group-created", "cvm-submitted",
                      "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"}
+RETIREMENT_PHASES = {"blob-role-delete-submitted", "blob-role-deleted",
+                     "builder-deallocate-submitted", "builder-retained",
+                     "builder-delete-submitted", "builder-retired"}
+PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"gallery-submitted", "definition-submitted"}
 PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
-                           "gallery-api-checked", "blob-role-delete-submitted",
-                           "blob-role-deleted", "builder-deallocate-submitted", "builder-retained",
-                           "builder-delete-submitted", "builder-retired"} | CVM_RESUME_PHASES
+                           "gallery-api-checked"} | RETIREMENT_PHASES | CVM_RESUME_PHASES
 
 
 def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -62,6 +64,14 @@ def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
         _deallocate_failed_cvm(root, azure, record)
     except Exception as error:
         state.record_error(root, record, f"CVM deallocation unresolved: {error}")
+
+
+def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Persist the new ordering before the first retirement effect."""
+    record["builder_retirement_before_gallery"] = True
+    state.save(root, record)
+    _retire_builder(root, azure, record,
+                    delete_builder=record.get("builder_disposition", "delete") == "delete")
 
 
 def regions(root: Path, profile_name: str) -> dict:
@@ -166,8 +176,8 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
             _staging(root, azure, record)
             _grant_builder_blob(root, azure, record)
             _stage_blob(root, profile, record)
+            _retire_before_gallery(root, azure, record)
             _gallery(root, azure, record, cert_b64)
-            _retire_builder(root, azure, record, delete_builder=delete_builder)
             _create_group(root, azure, record, "cvm")
             _deploy_cvm(root, profile, azure, record)
             _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
@@ -262,8 +272,28 @@ def _resume_locked(root: Path, run_id: str) -> str:
         revocation = (record.get("failure_blob_role_revocation") or {}).get("status")
         _require(revocation not in {"submitted", "unconfirmed-create"},
                  "temporary Blob role creation/deletion is unconfirmed; inspect status and cleanup")
-        _require(revocation != "verified" or previous_phase in PUBLISHED_RESUME_PHASES,
+        pre_gallery_resume = (record.get("builder_retirement_before_gallery") is True and
+                              previous_phase in PRE_GALLERY_RESUME_PHASES)
+        _require(revocation != "verified" or previous_phase in PUBLISHED_RESUME_PHASES or
+                 pre_gallery_resume,
                  "temporary Blob role was revoked after failure; inspect status, cleanup and start a fresh run")
+        if pre_gallery_resume:
+            # The signed Blob was fully read back before retirement began.
+            # Recover the exact retirement effect, then continue Gallery
+            # without restarting the builder or restoring its Blob grant.
+            _account_preflight(azure, profile, builder_required=False)
+            _group_readback(azure, record, "image")
+            if previous_phase in RETIREMENT_PHASES:
+                _retire_before_gallery(root, azure, record)
+            else:
+                _builder_retirement_readback(azure, record)
+            _gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"),
+                     resume=previous_phase if previous_phase in {"gallery-submitted",
+                                                                "definition-submitted"} else None)
+            _create_group(root, azure, record, "cvm")
+            _deploy_cvm(root, profile, azure, record)
+            _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
+            return run_id
         if previous_phase in PUBLISHED_RESUME_PHASES:
             # The Blob was fully verified before the conditional Gallery PUT.
             # No builder restart or repeated upload is needed from this point.
@@ -278,8 +308,11 @@ def _resume_locked(root: Path, run_id: str) -> str:
                 if previous_phase == "cvm-group-create-submitted":
                     state.advance(root, record, "cvm-group-created")
             else:
-                _retire_builder(root, azure, record,
-                                delete_builder=record.get("builder_disposition", "delete") == "delete")
+                if record.get("builder_retirement_before_gallery") is True:
+                    _builder_retirement_readback(azure, record)
+                else:
+                    _retire_builder(root, azure, record,
+                                    delete_builder=record.get("builder_disposition", "delete") == "delete")
                 _create_group(root, azure, record, "cvm")
             if previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
                                   "guest-secure-boot-verified"}:
@@ -365,11 +398,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _stage_blob(root, profile, record, upload=False)
         else:
             _stage_blob(root, profile, record)
+        _retire_before_gallery(root, azure, record)
         _gallery(root, azure, record, cert_b64,
                  resume=previous_phase if previous_phase in {"gallery-submitted",
                                                     "definition-submitted"} else None)
-        _retire_builder(root, azure, record,
-                        delete_builder=record.get("builder_disposition", "delete") == "delete")
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")

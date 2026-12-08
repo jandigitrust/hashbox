@@ -51,8 +51,9 @@ in final GET are inconclusive; an explicitly different certificate fails.
 The guest proof is required before completion. An earlier revision of this
 publication path completed a live run with guest UEFI db verification.
 
-The temporary Blob role is removed after publication. The builder is retained
-deallocated by default with its Guix store, disk and public IP. A later run
+The temporary Blob role is removed after full Blob verification and before
+Gallery publication. The builder is retained deallocated by default with its
+Guix store, disk and public IP. A later run
 may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the
 original owner. A local pool lock serializes builder use and deletion.
