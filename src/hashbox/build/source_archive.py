@@ -62,15 +62,26 @@ def collect(root: Path) -> list[Path]:
 
 def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
     """Recognize the original PEM and common DER re-encodings in source text."""
-    values = [base64.b64encode(key_bytes)]
+    values: list[bytes] = []
+
+    def add_encodings(data: bytes) -> None:
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = encode(data)
+            values.extend((encoded, encoded.rstrip(b"=")))
+        hexadecimal = data.hex().encode("ascii")
+        values.extend((hexadecimal, hexadecimal.upper()))
+
+    add_encodings(key_bytes)
     for block in re.finditer(
             rb"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s*(.*?)\s*-----END \1-----",
             key_bytes, flags=re.S):
-        values.append(re.sub(rb"\s+", b"", block.group(2)))
+        add_encodings(base64.b64decode(re.sub(rb"\s+", b"", block.group(2)), validate=True))
     for command in (
             ["openssl", "pkey", "-in", str(private_key), "-passin", "pass:", "-outform", "DER"],
             ["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", str(private_key),
-             "-passin", "pass:", "-outform", "DER"]):
+             "-passin", "pass:", "-outform", "DER"],
+            ["openssl", "rsa", "-traditional", "-in", str(private_key), "-passin", "pass:",
+             "-outform", "DER"]):
         try:
             result = subprocess.run(command, capture_output=True, timeout=20, check=True)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
@@ -78,8 +89,7 @@ def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
         der = result.stdout
         if not der:
             raise SourceError("Secure Boot private key DER encoding is empty")
-        values.extend((base64.b64encode(der), base64.urlsafe_b64encode(der),
-                       der.hex().encode("ascii"), der.hex().upper().encode("ascii")))
+        add_encodings(der)
     return values
 
 

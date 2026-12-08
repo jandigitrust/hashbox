@@ -219,6 +219,9 @@ def _verify_attached(unsigned: bytes, signed: bytes, signature: bytes, optional:
 
 def _docker_signer(image_id: str, work: Path, arguments: list[str], *,
                    ephemeral: Path | None = None, input_efi: Path | None = None) -> None:
+    for source in (work, ephemeral, input_efi):
+        if source is not None and any(character in str(source) for character in ',\r\n"\\'):
+            raise SigningError("Docker bind source path contains mount delimiters")
     name = "hashbox-local-sign-" + secrets.token_hex(8)
     command = ["docker", "run", "--rm", "--name", name, "--network", "none",
                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
