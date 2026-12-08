@@ -41,7 +41,8 @@ CVM_RESUME_PHASES = {"cvm-group-create-submitted", "cvm-group-created", "cvm-sub
 RETIREMENT_PHASES = {"blob-role-delete-submitted", "blob-role-deleted",
                      "builder-deallocate-submitted", "builder-retained",
                      "builder-delete-submitted", "builder-retired"}
-PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"gallery-submitted", "definition-submitted"}
+PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"blob-verified", "gallery-submitted",
+                                                  "definition-submitted"}
 PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
                            "gallery-api-checked"} | RETIREMENT_PHASES | CVM_RESUME_PHASES
 SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted",
@@ -268,8 +269,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
         revocation = (record.get("failure_blob_role_revocation") or {}).get("status")
         _require(revocation not in {"submitted", "unconfirmed-create"},
                  "temporary Blob role creation/deletion is unconfirmed; inspect status and cleanup")
-        pre_gallery_resume = (record.get("builder_retirement_before_gallery") is True and
-                              previous_phase in PRE_GALLERY_RESUME_PHASES)
+        pre_gallery_resume = (previous_phase in PRE_GALLERY_RESUME_PHASES and
+                              (record.get("builder_retirement_before_gallery") is True or
+                               (previous_phase == "blob-verified" and revocation == "verified")))
         _require(revocation != "verified" or previous_phase in PUBLISHED_RESUME_PHASES or
                  pre_gallery_resume,
                  "temporary Blob role was revoked after failure; inspect status, cleanup and start a fresh run")
@@ -279,7 +281,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
             # without restarting the builder or restoring its Blob grant.
             _account_preflight(azure, profile, builder_required=False)
             _group_readback(azure, record, "image")
-            if previous_phase in RETIREMENT_PHASES:
+            if previous_phase == "blob-verified" or previous_phase in RETIREMENT_PHASES:
                 _retire_before_gallery(root, azure, record)
             else:
                 _builder_retirement_readback(azure, record)
@@ -310,6 +312,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
                     _retire_builder(root, azure, record,
                                     delete_builder=record.get("builder_disposition", "delete") == "delete")
                 _create_group(root, azure, record, "cvm")
+            # A created CVM group has no deployment to recover yet.
             if previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
                                   "guest-secure-boot-verified"}:
                 _resume_cvm(root, profile, azure, record)

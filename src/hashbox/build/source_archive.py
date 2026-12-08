@@ -9,6 +9,7 @@ import io
 import re
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 
 EXCLUDED = {
@@ -59,6 +60,29 @@ def collect(root: Path) -> list[Path]:
     return files
 
 
+def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
+    """Recognize the original PEM and common DER re-encodings in source text."""
+    values = [base64.b64encode(key_bytes)]
+    for block in re.finditer(
+            rb"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s*(.*?)\s*-----END \1-----",
+            key_bytes, flags=re.S):
+        values.append(re.sub(rb"\s+", b"", block.group(2)))
+    for command in (
+            ["openssl", "pkey", "-in", str(private_key), "-passin", "pass:", "-outform", "DER"],
+            ["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", str(private_key),
+             "-passin", "pass:", "-outform", "DER"]):
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=20, check=True)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise SourceError("Secure Boot private key could not be checked for alternate encodings") from error
+        der = result.stdout
+        if not der:
+            raise SourceError("Secure Boot private key DER encoding is empty")
+        values.extend((base64.b64encode(der), base64.urlsafe_b64encode(der),
+                       der.hex().encode("ascii"), der.hex().upper().encode("ascii")))
+    return values
+
+
 def create(root: Path, output: Path, *, private_key: Path | None = None) -> tuple[str, int]:
     """Write a no-replace .tar.gz and return its digest and source file count."""
     if output.exists() or output.is_symlink():
@@ -68,12 +92,7 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
     key_bytes = private_key.read_bytes() if private_key else None
     if key_bytes is not None and not key_bytes:
         raise SourceError("Secure Boot private key is empty")
-    encoded_keys = [base64.b64encode(key_bytes)] if key_bytes else []
-    if key_bytes:
-        for block in re.finditer(
-                rb"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s*(.*?)\s*-----END \1-----",
-                key_bytes, flags=re.S):
-            encoded_keys.append(re.sub(rb"\s+", b"", block.group(2)))
+    encoded_keys = _private_key_encodings(private_key, key_bytes) if key_bytes else []
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with output.open("xb") as target:

@@ -6,7 +6,10 @@ current source revision has not completed a fresh end-to-end live run.
 
 Keep Azure credentials, private keys, local profile state and unredacted logs
 outside the publishable source. The UEFI DB signing key stays in an owner-only
-file on the operator machine. The pinned local Docker tool parses the bounded
+file without extended ACL grants on the operator machine. The source archiver
+rejects the configured key in its original form and common DER text encodings;
+it cannot prove that arbitrary source text does not encode a secret. The pinned
+local Docker tool parses the bounded
 read-only EFI/UKI with a throwaway key. The host independently checks the
 Authenticode SHA-256 digest and final executable bytes against the downloaded
 EFI. Local OpenSSL signs only the small digest content with the operator key;

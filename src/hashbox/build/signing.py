@@ -12,6 +12,7 @@ import ssl
 import struct
 import stat
 import subprocess
+import sys
 import tempfile
 
 from hashbox.project.config import AzureProfile
@@ -30,6 +31,21 @@ def _openssl(*arguments: str, input: bytes | None = None) -> bytes:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise SigningError(f"local OpenSSL {arguments[0]} could not complete") from error
     return result.stdout
+
+
+def _reject_key_acl(key: Path) -> None:
+    """macOS ACL grants can bypass owner-only mode bits."""
+    if sys.platform != "darwin":
+        return
+    try:
+        result = subprocess.run(["/bin/ls", "-led", str(key)], capture_output=True,
+                                text=True, timeout=10, check=True)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise SigningError("Secure Boot private key ACL could not be checked") from error
+    lines = result.stdout.splitlines()
+    if not lines or not lines[0].split() or lines[0].split()[0].endswith("+") or any(
+            re.match(r"\s*\d+:\s", line) for line in lines[1:]):
+        raise SigningError("Secure Boot private key has an extended ACL")
 
 
 def certificate_identity(profile: AzureProfile, root: Path, *,
@@ -51,6 +67,7 @@ def certificate_identity(profile: AzureProfile, root: Path, *,
     if require_private_key:
         if key.stat().st_mode & 0o077:
             raise SigningError("Secure Boot private key must be readable only by its owner")
+        _reject_key_acl(key)
         private_public = _openssl("pkey", "-in", str(key), "-passin", "pass:",
                                   "-pubout", "-outform", "DER")
         certificate_public = _openssl("x509", "-in", str(certificate), "-pubkey", "-noout")

@@ -146,6 +146,10 @@ fi
 chmod 600 "$HOME/.config/hashbox/secure-boot/db.key"
 ```
 
+The signing key must have no read grants to other users. On macOS the CLI
+also rejects extended ACL entries, which `chmod 600` may leave in place;
+inspect an existing key with `ls -le` before using it.
+
 Edit `.local/profiles/dev.toml`:
 
 | Field | What to enter |
@@ -273,8 +277,9 @@ submitted start, deallocate or delete is not resent while its result remains
 unconfirmed. The builder's temporary Blob grant is removed and its VM is
 deallocated or deleted after full Blob readback, before Gallery publication.
 Resume can finish a confirmed retirement and Gallery setup without restarting
-the builder. A failed run also revokes its temporary Blob grant. If that happens
-before the Blob is fully verified, clean up that run and start a new one;
+the builder. It can also retire a builder whose Blob grant was revoked after
+the full Blob readback. A failed run revokes its temporary Blob grant. If that
+happens before the Blob is fully verified, clean up that run and start a new one;
 cleanup removes that run's builder group along with its other owned groups.
 Resume rejects unsupported saved source or certificate identity using local
 checks before contacting Azure. Once the signed VHD is ready, later recovery

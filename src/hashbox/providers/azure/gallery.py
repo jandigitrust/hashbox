@@ -293,8 +293,17 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str, *, resume
     version_tags = {**tags, "artifact_sha256": record["artifacts"]["derived_vhd_sha256"],
                     "uefi_db_sha256": record["artifacts"]["uefi_db_certificate_sha256"]}
     body_path = state.run_path(root, run_id) / "version-1-0-0.request.json"
-    _require(not body_path.exists(), "Gallery REST request file already exists")
-    _json_file(body_path, _version_request(record, version_tags, cert_b64))
+    request = _version_request(record, version_tags, cert_b64)
+    if body_path.exists() or body_path.is_symlink():
+        # A stop after writing this file, but before the PUT checkpoint, may
+        # leave the definition phase saved. Reuse only the exact saved bytes.
+        expected = (json.dumps(request, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        _require(resume == "definition-submitted" and not record.get("gallery_publication") and
+                 body_path.is_file() and not body_path.is_symlink() and
+                 body_path.read_bytes() == expected,
+                 "saved Gallery request differs before publication")
+    else:
+        _json_file(body_path, request)
     record["resources"].update(gallery_name=gallery, image_definition_name=definition,
                                gallery_version=version, gallery_version_id=version_id)
     record["gallery_publication"] = {
