@@ -132,60 +132,62 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
             record["resources"][key] = origin["resources"][key]
     state.save(root, record)
     run_id = record["run_id"]
-    try:
-        directory = state.run_path(root, run_id)
-        source_sha, file_count = create_archive(root, directory / "source.tar.gz",
-                                                private_key=profile.secure_boot_key)
-        with tarfile.open(directory / "source.tar.gz", "r:gz") as source:
-            service = source.extractfile("toolchain/attestor/start-guest-service.sh")
-            _require(service is not None, "source archive lacks the managed Attestor service")
-            service_sha = hashlib.sha256(service.read()).hexdigest()
-        record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count,
-                                   attestor_service_source_sha256=service_sha)
-        state.advance(root, record, "source-captured")
-        _absent_groups(azure, record)
-        _log(f"Selected region: {profile.location}; builder, staging, Gallery and CVM stay there.")
-        _log(f"Run {run_id}: image and CVM groups are reserved by name.")
-        for role, group in record["groups"].items():
-            _log(f"  {role}: {group['name']}")
-        _log(f"  first instance: {record['resources']['cvm_name']}")
-        _log(f"Compute retail: builder ${builder_hourly:.3f}/h while running; "
-             f"CVM ${cvm_hourly:.3f}/h until cleanup; disks and storage extra.")
-        if origin is None:
-            _log("Creating a fresh builder; this run will retain it deallocated by default.")
-            _builder_apply(root, profile, record)
-        else:
-            state.advance(root, record, "builder-reuse-start-submitted")
-            _log(f"Reusing deallocated builder from run {origin['run_id']} and its Guix store...")
-            _ensure_builder_running(root, azure, record)
-            _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
-            state.advance(root, record, "builder-created")
-        metadata, cert_b64 = _builder_build(root, profile, azure, record)
-        _create_group(root, azure, record, "image")
-        _staging(root, azure, record)
-        _grant_builder_blob(root, azure, record)
-        _stage_blob(root, profile, record)
-        _gallery(root, azure, record, cert_b64)
-        _retire_builder(root, azure, record, delete_builder=delete_builder)
-        _create_group(root, azure, record, "cvm")
-        _deploy_cvm(root, profile, azure, record)
-        _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
-             f"{record['resources']['cvm_public_ip']}")
-        _log(f"Gallery version: {record['resources']['gallery_version_id']}")
-        _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
-        return run_id
-    except (Exception, KeyboardInterrupt) as error:
-        state.record_error(root, record, f"{type(error).__name__}: {error}")
-        _log(f"Run {run_id} failed in phase {record['phase']}: {error}")
-        _limit_failed_run(root, azure, record)
-        _log(f"Inspect with: hashbox status {run_id}")
-        _log(f"Remove owned groups with: hashbox cleanup {run_id}")
-        raise
+    with state.locked(root, run_id):
+        try:
+            directory = state.run_path(root, run_id)
+            source_sha, file_count = create_archive(root, directory / "source.tar.gz",
+                                                    private_key=profile.secure_boot_key)
+            with tarfile.open(directory / "source.tar.gz", "r:gz") as source:
+                service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+                _require(service is not None, "source archive lacks the managed Attestor service")
+                service_sha = hashlib.sha256(service.read()).hexdigest()
+            record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count,
+                                       attestor_service_source_sha256=service_sha)
+            state.advance(root, record, "source-captured")
+            _absent_groups(azure, record)
+            _log(f"Selected region: {profile.location}; builder, staging, Gallery and CVM stay there.")
+            _log(f"Run {run_id}: image and CVM groups are reserved by name.")
+            for role, group in record["groups"].items():
+                _log(f"  {role}: {group['name']}")
+            _log(f"  first instance: {record['resources']['cvm_name']}")
+            _log(f"Compute retail: builder ${builder_hourly:.3f}/h while running; "
+                 f"CVM ${cvm_hourly:.3f}/h until cleanup; disks and storage extra.")
+            if origin is None:
+                _log("Creating a fresh builder; this run will retain it deallocated by default.")
+                _builder_apply(root, profile, record)
+            else:
+                state.advance(root, record, "builder-reuse-start-submitted")
+                _log(f"Reusing deallocated builder from run {origin['run_id']} and its Guix store...")
+                _ensure_builder_running(root, azure, record)
+                _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
+                state.advance(root, record, "builder-created")
+            metadata, cert_b64 = _builder_build(root, profile, azure, record)
+            _create_group(root, azure, record, "image")
+            _staging(root, azure, record)
+            _grant_builder_blob(root, azure, record)
+            _stage_blob(root, profile, record)
+            _gallery(root, azure, record, cert_b64)
+            _retire_builder(root, azure, record, delete_builder=delete_builder)
+            _create_group(root, azure, record, "cvm")
+            _deploy_cvm(root, profile, azure, record)
+            _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
+                 f"{record['resources']['cvm_public_ip']}")
+            _log(f"Gallery version: {record['resources']['gallery_version_id']}")
+            _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
+            return run_id
+        except (Exception, KeyboardInterrupt) as error:
+            state.record_error(root, record, f"{type(error).__name__}: {error}")
+            _log(f"Run {run_id} failed in phase {record['phase']}: {error}")
+            _limit_failed_run(root, azure, record)
+            _log(f"Inspect with: hashbox status {run_id}")
+            _log(f"Remove owned groups with: hashbox cleanup {run_id}")
+            raise
 
 
 def resume(root: Path, run_id: str) -> str:
     with state.builder_pool_locked(root):
-        return _resume_locked(root, run_id)
+        with state.locked(root, run_id):
+            return _resume_locked(root, run_id)
 
 
 def _resume_locked(root: Path, run_id: str) -> str:
