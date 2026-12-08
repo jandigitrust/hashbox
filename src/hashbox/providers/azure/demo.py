@@ -71,12 +71,23 @@ def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
         state.record_error(root, record, f"CVM deallocation unresolved: {error}")
 
 
-def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict) -> None:
+def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict,
+                           *, resume_phase: str | None = None) -> None:
     """Persist the new ordering before the first retirement effect."""
+    saved = record.get("pre_retirement_gallery_phase")
+    _require(saved is None or saved in {"gallery-submitted", "definition-submitted"},
+             "saved Gallery recovery phase is invalid")
+    if resume_phase is not None:
+        _require(resume_phase in {"gallery-submitted", "definition-submitted"} and
+                 saved in {None, resume_phase}, "Gallery recovery phase differs")
+        record["pre_retirement_gallery_phase"] = resume_phase
     record["builder_retirement_before_gallery"] = True
     state.save(root, record)
     _retire_builder(root, azure, record,
                     delete_builder=record.get("builder_disposition", "delete") == "delete")
+    saved = record.pop("pre_retirement_gallery_phase", None)
+    if saved is not None:
+        state.advance(root, record, saved)
 
 
 def regions(root: Path, profile_name: str) -> dict:
@@ -281,13 +292,15 @@ def _resume_locked(root: Path, run_id: str) -> str:
             # without restarting the builder or restoring its Blob grant.
             _account_preflight(azure, profile, builder_required=False)
             _group_readback(azure, record, "image")
-            if previous_phase == "blob-verified" or previous_phase in RETIREMENT_PHASES:
-                _retire_before_gallery(root, azure, record)
+            gallery_resume = record.get("pre_retirement_gallery_phase") or (
+                previous_phase if previous_phase in {"gallery-submitted", "definition-submitted"} else None)
+            if (previous_phase == "blob-verified" or previous_phase in RETIREMENT_PHASES or
+                    record.get("pre_retirement_gallery_phase")):
+                _retire_before_gallery(root, azure, record, resume_phase=gallery_resume)
             else:
                 _builder_retirement_readback(azure, record)
             _gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"),
-                     resume=previous_phase if previous_phase in {"gallery-submitted",
-                                                                "definition-submitted"} else None)
+                     resume=gallery_resume)
             _create_group(root, azure, record, "cvm")
             _deploy_cvm(root, profile, azure, record)
             _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
@@ -394,10 +407,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _stage_blob(root, profile, record, upload=False)
         else:
             _stage_blob(root, profile, record)
-        _retire_before_gallery(root, azure, record)
-        _gallery(root, azure, record, cert_b64,
-                 resume=previous_phase if previous_phase in {"gallery-submitted",
-                                                    "definition-submitted"} else None)
+        gallery_resume = previous_phase if previous_phase in {"gallery-submitted", "definition-submitted"} else None
+        _retire_before_gallery(root, azure, record, resume_phase=gallery_resume)
+        _gallery(root, azure, record, cert_b64, resume=gallery_resume)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
