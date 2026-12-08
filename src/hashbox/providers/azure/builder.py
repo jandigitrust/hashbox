@@ -160,7 +160,7 @@ def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None
 
 
 def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: RemoteSSH,
-                   remote_sha: str) -> tuple[dict, str]:
+                   remote_sha: str, *, restart: bool = False) -> tuple[dict, str]:
     workdir = _workdir(record)
     base = f"{workdir}/dist/HashBox-azure-gen2-x86_64.vhd"
     _log("Transferring the unsigned EFI entry for local signing; the VHD stays on the builder...")
@@ -173,6 +173,9 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
     _require(record["resources"].get("secure_boot_certificate_sha256") == cert_sha,
              "Secure Boot certificate differs from the saved run")
     state.advance(root, record, "unsigned-entry-prepare-submitted")
+    if restart:
+        # Only the current run's signing scratch and uncommitted derived output.
+        remote.run(["rm", "-rf", "--", signing_dir, signed_output], timeout=120)
     remote.run(["mkdir", "-m", "700", signing_dir], timeout=60)
     extract = (f"cd {workdir} && ./backends/guix/guix.sh shell --pure "
                f"-m backends/guix/manifests/secure-boot-tools.scm -- "

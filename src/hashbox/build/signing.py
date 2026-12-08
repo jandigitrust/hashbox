@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -29,8 +30,9 @@ def certificate_identity(profile: AzureProfile, root: Path) -> tuple[str, bytes]
     key, certificate = profile.secure_boot_key, profile.secure_boot_certificate
     if key is None or certificate is None:
         raise SigningError("set secure_boot.private_key and secure_boot.certificate in the profile")
+    checkout = root.resolve(strict=True)
     for path in (key, certificate):
-        if not path.is_absolute() or path.is_relative_to(root):
+        if not path.is_absolute() or path.resolve(strict=True).is_relative_to(checkout):
             raise SigningError("Secure Boot files must be absolute paths outside the checkout")
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -49,7 +51,7 @@ def certificate_identity(profile: AzureProfile, root: Path) -> tuple[str, bytes]
 
 
 def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> None:
-    """The Docker fallback builds a small local signing tool before it sees the key."""
+    """The Docker fallback builds a pinned local signer before it sees the key."""
     key, certificate = profile.secure_boot_key, profile.secure_boot_certificate
     certificate_identity(profile, root)
     if shutil.which("sbsign"):
@@ -60,10 +62,18 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
             raise SigningError("install sbsign or Docker for local EFI signing")
         directory = root / "toolchain/secure-boot"
         dockerfile = directory / "Dockerfile.signer"
-        tag = "hashbox-local-signer:" + hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:16]
-        if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
-            subprocess.run(["docker", "build", "--pull", "--quiet", "-t", tag,
-                            "-f", str(dockerfile), str(directory)], check=True, timeout=600)
+        image_id_file = output.parent / "signer-image-id"
+        try:
+            subprocess.run(["docker", "build", "--quiet", "--iidfile", str(image_id_file),
+                            "-f", str(dockerfile), str(directory)],
+                           capture_output=True, check=True, timeout=600)
+            image_id = image_id_file.read_text().strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+                raise SigningError("local signer image identity is invalid")
+        except (OSError, subprocess.SubprocessError) as error:
+            raise SigningError("local Docker signer preparation failed") from error
+        finally:
+            image_id_file.unlink(missing_ok=True)
         command = ["docker", "run", "--rm", "--network", "none", "--read-only",
                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                    "--user", f"{os.getuid()}:{os.getgid()}",
@@ -71,7 +81,7 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
                    "--mount", f"type=bind,src={certificate},dst=/cert,readonly",
                    "--mount", f"type=bind,src={unsigned},dst=/unsigned,readonly",
                    "--mount", f"type=bind,src={output.parent},dst=/output",
-                   tag, "sbsign", "--key", "/key", "--cert", "/cert",
+                   image_id, "sbsign", "--key", "/key", "--cert", "/cert",
                    "--output", "/output/signed.efi", "/unsigned"]
     try:
         subprocess.run(command, check=True, timeout=300, capture_output=True)

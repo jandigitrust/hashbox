@@ -166,7 +166,9 @@ def retained_builders(project: Path, subscription_id: str, location: str,
         # A failed signer leaves the Guix store intact. It can be lent only
         # before staging, with no temporary Blob role or image/CVM group.
         failed_before_staging = (
-            record.get("phase") == "base-vhd-built" and bool(record.get("errors")) and
+            record.get("phase") in {"base-vhd-built", "unsigned-entry-prepare-submitted",
+                                    "unsigned-entry-downloaded", "signed-entry-upload-submitted"} and
+            bool(record.get("errors")) and
             record.get("builder_failure_deallocation") == "verified" and
             not resources.get("blob_role_assignment_id") and
             not any((record.get("groups") or {}).get(role, {}).get("observed")

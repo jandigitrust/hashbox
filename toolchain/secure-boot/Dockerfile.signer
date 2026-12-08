@@ -1,3 +1,16 @@
-FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends sbsigntool \
-    && rm -rf /var/lib/apt/lists/*
+# The local signer sees the operator's private key. Keep every downloaded byte pinned.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) package_sha=ae14776b92b5ae136c1a122086eadedd2110075319df4f54632fba717c85c35f ;; \
+      arm64) package_sha=a131ffa05ba0db517cf3d7656a747f4a115364e5f1dff7dd4afedc87bde04948 ;; \
+      *) echo "unsupported signer architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    package="sbsigntool_0.9.4-3.1ubuntu7_${TARGETARCH}.deb"; \
+    apt-get update; \
+    apt-get download sbsigntool=0.9.4-3.1ubuntu7; \
+    echo "$package_sha  $package" | sha256sum -c -; \
+    dpkg -i "./$package"; \
+    rm -f -- "$package"; \
+    rm -rf /var/lib/apt/lists/*

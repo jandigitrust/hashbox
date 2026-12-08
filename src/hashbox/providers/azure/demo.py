@@ -174,7 +174,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
     advise_attestor(root, operation="builder resume")
     record = state.load(root, run_id)
     _require(record["phase"] in {"source-on-builder", "builder-install-resume-submitted",
-                                 "builder-ready", "resume-builder-wait", "blob-role-created"},
+                                 "builder-ready", "resume-builder-wait", "blob-role-created",
+                                 "base-vhd-built", "unsigned-entry-prepare-submitted",
+                                 "unsigned-entry-downloaded", "signed-entry-upload-submitted"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -182,16 +184,19 @@ def _resume_locked(root: Path, run_id: str) -> str:
              profile.builder_size == record["resources"].get("builder_size") and
              profile.cvm_size == record["resources"].get("cvm_size"),
              "resume profile subscription or VM sizes differ from saved run")
-    if "secure_boot_certificate_sha256" in record["resources"]:
-        cert_sha, _ = certificate_identity(profile, root)
-        _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
-                 "resume Secure Boot certificate differs from saved run")
+    _require(record["resources"].get("secure_boot_certificate_sha256"),
+             "saved run predates operator-local signing; start a fresh run")
+    cert_sha, _ = certificate_identity(profile, root)
+    _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
+             "resume Secure Boot certificate differs from saved run")
     profile = replace(profile, location=record["location"])
     archive = state.run_path(root, run_id) / "source.tar.gz"
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     _require(digest == record["artifacts"]["source_archive_sha256"],
              "saved source archive differs from the builder source identity")
     with tarfile.open(archive, "r:gz") as source:
+        _require("toolchain/secure-boot/Dockerfile.signer" in source.getnames(),
+                 "saved source predates operator-local signing; start a fresh run")
         try:
             service = source.extractfile("toolchain/attestor/start-guest-service.sh")
         except KeyError:
@@ -240,12 +245,18 @@ def _resume_locked(root: Path, run_id: str) -> str:
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
             _resume_builder_install(root, record, remote)
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted",
-                              "builder-ready", "resume-builder-wait"}:
+                              "builder-ready", "resume-builder-wait", "base-vhd-built",
+                              "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
+                              "signed-entry-upload-submitted"}:
             state.advance(root, record, "resume-builder-wait")
             _finish_existing_build(root, record, remote)
             state.advance(root, record, "base-vhd-built")
             _log("Existing Guix build produced a verified base VHD; continuing Secure Boot signing...")
-            metadata, cert_b64 = _sign_base_vhd(root, profile, record, remote, digest)
+            metadata, cert_b64 = _sign_base_vhd(root, profile, record, remote, digest,
+                                                  restart=previous_phase in {
+                                                      "unsigned-entry-prepare-submitted",
+                                                      "unsigned-entry-downloaded",
+                                                      "signed-entry-upload-submitted"})
             _create_group(root, azure, record, "image")
             _staging(root, azure, record)
             _grant_builder_blob(root, azure, record)
@@ -261,10 +272,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
             cert_b64 = remote.run(["base64", "-w0", signed + "/uefi-db.der"], timeout=60)
             _require(hashlib.sha256(base64.b64decode(cert_b64, validate=True)).hexdigest() ==
                      metadata.get("uefi_db_certificate_sha256"), "UEFI DB certificate differs")
-            if record["resources"].get("secure_boot_certificate_sha256"):
-                _require(metadata.get("uefi_db_certificate_sha256") ==
-                         record["resources"]["secure_boot_certificate_sha256"],
-                         "resumed VHD certificate differs from local signer")
+            _require(metadata.get("uefi_db_certificate_sha256") == cert_sha,
+                     "resumed VHD certificate differs from local signer")
         _stage_blob(root, profile, record)
         _retire_builder(root, azure, record,
                         delete_builder=record.get("builder_disposition", "delete") == "delete")

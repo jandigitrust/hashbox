@@ -23,8 +23,9 @@ Run the controller from a macOS or Linux machine with:
 
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
-own Azure CLI session. On macOS, Docker builds a small signer tool once and
-runs it without network access while the private key is mounted read-only;
+own Azure CLI session. On macOS, Docker builds the signer (reusing its local build cache) from a pinned Ubuntu
+image and SHA-256-checked `sbsigntool` package, then runs it without network
+access while the private key is mounted read-only;
 neither the Guix image nor the Linux kernel is built locally. A local OCI
 builder is otherwise needed only if you later build
 the separate [hello service](services/oci-hello/README.md). The Azure builder builds Attestor with Docker Buildx
@@ -209,6 +210,10 @@ bodies go under `.local/demo-runs/` and are excluded from source archives. The
 run transfers only the bounded unsigned EFI/UKI from builder to operator,
 signs it locally, returns the signed entry and public certificate, then derives
 the signed VHD on builder. The private key never leaves the local machine.
+The builder is trusted to produce the intended EFI/UKI in this path. Transfer
+hashes and a local signature do not independently prove its build provenance;
+an independently reproduced EFI/UKI or authenticated build attestation would
+be required to defend against a compromised builder.
 It verifies the staged Blob byte-for-byte and publishes an exact Gallery version with one conditional
 REST PUT, deploys the CVM, and finishes only after Azure configuration and the
 guest Secure Boot, UEFI db and TPM checks pass. The image build includes the
@@ -243,8 +248,9 @@ If the builder build outlives the SSH connection, use
 limited to saved builder phases. It checks ownership before starting a
 deallocated builder, verifies the saved source, and restarts an interrupted
 Guix build only when no build or VHD is present. It never repeats an uncertain
-Gallery PUT.
-Resume rejects source archives from before the managed Attestor service before
+Gallery PUT. An interrupted local signing step rechecks the source and builder
+identity before replacing only that run's temporary signing files.
+Resume rejects source archives from before operator-local signing before
 starting the builder or changing Azure resources. If the service marker is
 missing but its script exists in the original verified archive, resume restores
 the digest from those exact archived bytes.
