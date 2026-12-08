@@ -257,6 +257,8 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
                         "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
         _require(len(matching) <= 1, "builder Blob role readback is ambiguous")
         if matching:
+            _require(incoming_phase != "blob-role-delete-submitted",
+                     "submitted Blob role deletion is unconfirmed; inspect status and cleanup")
             _log("Removing the temporary builder Blob role...")
             state.advance(root, record, "blob-role-delete-submitted")
             azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
@@ -270,6 +272,8 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         _require(not record.get("builder_owner_run_id"), "a borrowed builder belongs to its original run")
         if azure.group_exists(group):
             _group_readback(azure, record, "builder")
+            _require(incoming_phase != "builder-delete-submitted",
+                     "submitted builder group deletion is unconfirmed; inspect status and cleanup")
             state.advance(root, record, "builder-delete-submitted")
             azure.group_delete(group)
             azure.group_wait_deleted(group)
@@ -291,6 +295,8 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
              "builder identity or ownership differs before retention")
     view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", name, timeout=90)
     if "PowerState/deallocated" not in power_codes(view):
+        _require(incoming_phase != "builder-deallocate-submitted",
+                 "submitted builder deallocation is unconfirmed; inspect status and cleanup")
         state.advance(root, record, "builder-deallocate-submitted")
         azure.call("vm", "deallocate", "--resource-group", group, "--name", name,
                    "--no-wait", timeout=120)
@@ -352,6 +358,12 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         record["builder_failure_deallocation"] = "verified"
         state.save(root, record)
         return
+    _require((record.get("builder_restart") or {}).get("status") != "submitted",
+             "builder start is unconfirmed; inspect status and cleanup")
+    _require(record["phase"] not in {"builder-deallocate-submitted", "builder-delete-submitted"},
+             "builder retirement operation is unconfirmed; inspect status and cleanup")
+    _require(record.get("builder_failure_deallocation") != "submitted",
+             "prior failed-builder deallocation is unconfirmed; inspect status and cleanup")
     record["builder_failure_deallocation"] = "submitted"
     state.save(root, record)
     azure.call("vm", "deallocate", "--resource-group", group, "--name", vm,
@@ -395,8 +407,17 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
                       "--name", name, timeout=90)
     codes = power_codes(view)
     if "PowerState/running" in codes:
+        if (record.get("builder_restart") or {}).get("status") == "submitted":
+            record["builder_restart"] = {"status": "verified", "at": state.utc_now(),
+                                         "vm_id": expected_id, "public_ip_id": pip_id}
+            state.save(root, record)
         return
     if "PowerState/deallocated" in codes:
+        if record.get("builder_failure_deallocation") == "submitted":
+            record["builder_failure_deallocation"] = "verified"
+            state.save(root, record)
+        _require((record.get("builder_restart") or {}).get("status") != "submitted",
+                 "submitted builder start is unconfirmed; inspect status and cleanup")
         record["builder_restart"] = {"status": "submitted", "at": state.utc_now()}
         state.save(root, record)
         _log("Starting the exact retained builder for bounded resume...")

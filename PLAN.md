@@ -109,7 +109,9 @@ recovery reads back exact ownership and saved parameters without replaying an
 uncertain write. A completed Page Blob is downloaded and hashed again; a
 submitted Gallery PUT is read back against the saved request and is never
 replayed. A missing or incomplete resource after an uncertain submission
-requires `status`, explicit cleanup and a fresh run. A resumed CVM must match
+requires `status`, explicit cleanup and a fresh run. Submitted VM start,
+deallocation and group/role deletion are not resent without confirmed readback.
+A resumed CVM must match
 the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
 `status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.

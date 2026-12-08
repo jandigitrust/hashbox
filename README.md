@@ -268,7 +268,9 @@ uncertain Blob upload is read back in full; an uncertain Gallery PUT is never
 repeated. Image group, staging deployment, Blob role and Gallery recovery
 check exact IDs, ownership and saved request bodies before continuing. An
 unconfirmed or incomplete resource is not blindly overwritten: inspect
-`status`, use `cleanup` for the owned groups, then start a fresh run.
+`status`, use `cleanup` for the owned groups, then start a fresh run. A
+submitted start, deallocate or delete is not resent while its result remains
+unconfirmed.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.
 Resume rejects source archives from before operator-local signing before

@@ -213,6 +213,7 @@ def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
 
 def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
                            record: dict, vm: str, instance: dict, response: dict) -> None:
+    incoming_phase = record["phase"]
     group = record["groups"]["cvm"]["name"]
     outputs = response["properties"].get("outputs") or {}
     vm_id = outputs.get("vmId", {}).get("value")
@@ -263,9 +264,15 @@ def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
     if vm == record["resources"].get("cvm_name"):
         record["resources"].update(cvm_id=vm_id, cvm_public_ip=ip)
         record["cvm_azure_readback"] = azure_readback
-    state.advance(root, record, "cvm-created")
+    if incoming_phase != "cvm-start-submitted":
+        state.advance(root, record, "cvm-created")
     view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", vm, timeout=90)
     if "PowerState/deallocated" in power_codes(view):
+        if record.get("cvm_failure_deallocation") == "submitted":
+            record["cvm_failure_deallocation"] = "verified"
+            state.save(root, record)
+        _require(incoming_phase != "cvm-start-submitted",
+                 "submitted CVM start is unconfirmed; inspect status and cleanup")
         state.advance(root, record, "cvm-start-submitted")
         azure.call("vm", "start", "--resource-group", group, "--name", vm,
                    "--no-wait", timeout=120)
@@ -277,6 +284,8 @@ def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
         time.sleep(20)
     else:
         raise DemoError("CVM did not reach running power state")
+    if record["phase"] == "cvm-start-submitted":
+        state.advance(root, record, "cvm-created")
     azure_readback["power_state"] = "PowerState/running"
     azure_readback["power_checked_at"] = state.utc_now()
     state.save(root, record)
@@ -445,6 +454,10 @@ def _deallocate_failed_cvm(root: Path, azure: AzureCLI, record: dict,
         result[result_field] = "verified"
         state.save(root, record)
         return
+    _require(record["phase"] != "cvm-start-submitted",
+             "CVM start is unconfirmed; inspect status and cleanup")
+    _require(result.get(result_field) != "submitted",
+             "prior failed-CVM deallocation is unconfirmed; inspect status and cleanup")
     result[result_field] = "submitted"
     state.save(root, record)
     azure.call("vm", "deallocate", "--resource-group", group, "--name", name,
