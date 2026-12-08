@@ -104,7 +104,8 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     run_id = record["run_id"]
     try:
         directory = state.run_path(root, run_id)
-        source_sha, file_count = create_archive(root, directory / "source.tar.gz")
+        source_sha, file_count = create_archive(root, directory / "source.tar.gz",
+                                                private_key=profile.secure_boot_key)
         with tarfile.open(directory / "source.tar.gz", "r:gz") as source:
             service = source.extractfile("toolchain/attestor/start-guest-service.sh")
             _require(service is not None, "source archive lacks the managed Attestor service")

@@ -57,11 +57,15 @@ def collect(root: Path) -> list[Path]:
     return files
 
 
-def create(root: Path, output: Path) -> tuple[str, int]:
+def create(root: Path, output: Path, *, private_key: Path | None = None) -> tuple[str, int]:
     """Write a no-replace .tar.gz and return its digest and source file count."""
     if output.exists() or output.is_symlink():
         raise SourceError(f"source archive already exists: {output}")
     files = collect(root)
+    key_info = private_key.stat() if private_key else None
+    key_bytes = private_key.read_bytes() if private_key else None
+    if key_bytes is not None and not key_bytes:
+        raise SourceError("Secure Boot private key is empty")
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with output.open("xb") as target:
@@ -73,6 +77,9 @@ def create(root: Path, output: Path) -> tuple[str, int]:
                         metadata = path.lstat()
                         if len(content) != metadata.st_size or not stat.S_ISREG(metadata.st_mode):
                             raise SourceError(f"source changed while archived: {relative}")
+                        if key_info and ((metadata.st_dev, metadata.st_ino) ==
+                                         (key_info.st_dev, key_info.st_ino) or key_bytes in content):
+                            raise SourceError(f"source contains the Secure Boot private key: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)
                         entry.mode = 0o755 if metadata.st_mode & 0o111 else 0o644

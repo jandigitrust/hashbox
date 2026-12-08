@@ -24,8 +24,9 @@ Run the controller from a macOS or Linux machine with:
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
 own Azure CLI session. Docker builds the signer (reusing its local build cache) from a pinned Ubuntu
-image and SHA-256-checked `sbsigntool` package, then runs it without network
-access while the private key is mounted read-only;
+image and SHA-256-checked `sbsigntool` package. It parses the EFI with a
+throwaway key and no network access. Local OpenSSL signs only the bounded
+Authenticode digest content; the operator's key is never mounted in Docker;
 neither the Guix image nor the Linux kernel is built locally. A local OCI
 builder is otherwise needed only if you later build
 the separate [hello service](services/oci-hello/README.md). The Azure builder builds Attestor with Docker Buildx
@@ -218,7 +219,7 @@ and image groups receive separate generated names. `run` displays the run ID,
 names and compute prices before creating the builder. Local records and request
 bodies go under `.local/demo-runs/` and are excluded from source archives. The
 run transfers only the bounded unsigned EFI/UKI from builder to operator,
-signs it locally, returns the signed entry and public certificate, then derives
+signs its bounded Authenticode content locally, returns the signed entry and public certificate, then derives
 the signed VHD on builder. The private key never leaves the local machine.
 Only a freshly encoded public certificate is uploaded, even if the local PEM
 file contains other blocks. The builder is trusted to produce the intended

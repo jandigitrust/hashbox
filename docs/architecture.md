@@ -33,8 +33,10 @@ for prerequisites.
 | `src/hashbox/source/attestor.py` | Exact Attestor source pin, upstream advisory, verified source fetch and OCI archive identity. |
 
 The builder receives a bounded, history-free source archive and builds a Guix
-Azure Gen2 VHD. The bounded unsigned EFI/UKI travels to the operator machine,
-where it is signed with an owner-only private key outside the checkout. Only
+Azure Gen2 VHD. The bounded unsigned EFI/UKI travels to the operator machine.
+Docker parses it with a throwaway key; local OpenSSL signs only the bounded
+Authenticode content with an owner-only private key outside the checkout.
+Docker attaches and verifies that signature. Only
 the signed entry and a freshly encoded public certificate return to the builder;
 the large VHD stays there. Transfer hashes prove byte identity, while the
 operator trusts the builder to produce the intended EFI/UKI. The builder

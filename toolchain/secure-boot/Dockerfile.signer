@@ -1,4 +1,4 @@
-# The local signer sees the operator's private key. Keep every downloaded byte pinned.
+# The EFI parser sees only a throwaway key. Pin its base and package bytes.
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG TARGETARCH
 RUN set -eu; \

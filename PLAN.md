@@ -118,7 +118,8 @@ Owner-only run records and request bodies remain under `.local/`.
    exact archive, install Guix and Azure CLI, build the pinned Attestor OCI
    archive on the builder, and build the raw and fixed VHD with it embedded.
 3. After the build finishes, derive the bounded unsigned EFI entry on builder,
-   verify its transfer hash, and sign it locally with the operator's key.
+   verify its transfer hash, extract its bounded Authenticode content using
+   a throwaway key, and sign only that content locally with the operator's key.
    Return only the signed entry and public certificate; verify both before
    deriving the signed VHD. Record their SHA-256 values. The VHD stays on builder.
 4. Create the private image group and staging account. Give the builder only
