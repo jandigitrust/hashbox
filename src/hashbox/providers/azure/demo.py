@@ -502,13 +502,14 @@ def status(root: Path, run_id: str) -> dict:
 
 
 def cleanup(root: Path, run_id: str) -> None:
-    with state.builder_pool_locked(root):
-        _cleanup_locked(root, run_id)
+    _cleanup_locked(root, run_id)
 
 
 def _cleanup_locked(root: Path, run_id: str) -> None:
     """Delete only groups whose exact ID and run tags still match the saved run."""
-    with state.locked(root, run_id):
+    # The pool lock covers both the borrower read and builder-group deletion.
+    # Builder selection takes the same lock before recording a new borrower.
+    with state.builder_pool_locked(root), state.locked(root, run_id):
         record = state.load(root, run_id)
         azure = AzureCLI(record["subscription_id"])
         account = azure.json("account", "show", timeout=60)
