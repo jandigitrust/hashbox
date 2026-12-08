@@ -24,7 +24,7 @@ from .arm_templates import verify as verify_arm_templates
 from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder,
                       _ensure_builder_running, _finish_existing_build,
                       _refresh_builder_ssh_rule, _retire_builder, _builder_retirement_readback,
-                      _reusable_builder,
+                      _reusable_builder, _revoke_failed_blob_role,
                       _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
 from .cli import AzureCLI, power_codes
 from .cvm import _deallocate_failed_cvm, _deploy_cvm, _resume_cvm, attestor_status
@@ -34,6 +34,34 @@ from .gallery import (_gallery, _grant_builder_blob, _recover_builder_blob_role,
 from .instances import (assert_owned_cvm_group, create_instance, delete_cvm_group,
                         delete_instance, list_instances, list_runs)
 from .resources import _create_group, _group_readback
+
+
+CVM_RESUME_PHASES = {"cvm-group-create-submitted", "cvm-group-created", "cvm-submitted",
+                     "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"}
+PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
+                           "gallery-api-checked", "blob-role-delete-submitted",
+                           "blob-role-deleted", "builder-deallocate-submitted", "builder-retained",
+                           "builder-delete-submitted", "builder-retired"} | CVM_RESUME_PHASES
+
+
+def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Revoke the temporary storage grant, then stop only owned compute."""
+    try:
+        _revoke_failed_blob_role(root, azure, record)
+    except Exception as error:
+        state.record_error(root, record, f"builder Blob role revocation unresolved: {error}")
+        _log("Builder Blob role revocation is unresolved; inspect the owned image group.")
+    try:
+        _deallocate_failed_builder(root, azure, record)
+        if record.get("builder_failure_deallocation") == "verified":
+            _log("Builder deallocation verified to limit compute cost.")
+    except Exception as error:
+        state.record_error(root, record, f"builder deallocation unresolved: {error}")
+        _log("Builder deallocation is unresolved; inspect the exact builder group.")
+    try:
+        _deallocate_failed_cvm(root, azure, record)
+    except Exception as error:
+        state.record_error(root, record, f"CVM deallocation unresolved: {error}")
 
 
 def regions(root: Path, profile_name: str) -> dict:
@@ -149,17 +177,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"{type(error).__name__}: {error}")
         _log(f"Run {run_id} failed in phase {record['phase']}: {error}")
-        try:
-            _deallocate_failed_builder(root, azure, record)
-            if record.get("builder_failure_deallocation") == "verified":
-                _log("Builder deallocation verified to limit compute cost.")
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
-            _log("Builder deallocation is unresolved; inspect the exact builder group.")
-        try:
-            _deallocate_failed_cvm(root, azure, record)
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"CVM deallocation unresolved: {deallocation_error}")
+        _limit_failed_run(root, azure, record)
         _log(f"Inspect with: hashbox status {run_id}")
         _log(f"Remove owned groups with: hashbox cleanup {run_id}")
         raise
@@ -192,47 +210,59 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
-    profile = load_azure_profile(record["profile"], root)
-    _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
-             profile.builder_size == record["resources"].get("builder_size") and
-             profile.cvm_size == record["resources"].get("cvm_size"),
-             "resume profile subscription or VM sizes differ from saved run")
-    _require(record["resources"].get("secure_boot_certificate_sha256"),
-             "saved run predates operator-local signing; start a fresh run")
-    cert_sha, cert_der = certificate_identity(profile, root)
-    _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
-             "resume Secure Boot certificate differs from saved run")
-    profile = replace(profile, location=record["location"])
-    archive = state.run_path(root, run_id) / "source.tar.gz"
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    _require(digest == record["artifacts"]["source_archive_sha256"],
-             "saved source archive differs from the builder source identity")
-    with tarfile.open(archive, "r:gz") as source:
-        _require("toolchain/secure-boot/Dockerfile.signer" in source.getnames(),
-                 "saved source predates operator-local signing; start a fresh run")
-        try:
-            service = source.extractfile("toolchain/attestor/start-guest-service.sh")
-        except KeyError:
-            service = None
-        _require(service is not None,
-                 "saved source predates the managed Attestor service; start a fresh run")
-        service_sha = hashlib.sha256(service.read()).hexdigest()
-    saved_service = record["artifacts"].get("attestor_service_source_sha256")
-    _require(saved_service in (None, service_sha), "saved managed service digest differs")
-    record["artifacts"]["attestor_service_source_sha256"] = service_sha
-    state.save(root, record)
-    azure = AzureCLI(profile.subscription_id)
-    account = azure.json("account", "show", timeout=60)
-    _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
-             "Azure CLI did not return this run's subscription")
+    azure = AzureCLI(record["subscription_id"])
     try:
-        cvm_phases = {"cvm-group-create-submitted", "cvm-group-created", "cvm-submitted",
-                      "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"}
-        published_phases = {"gallery-version-put-submitted", "gallery-version-provisioned",
-                            "gallery-api-checked", "blob-role-delete-submitted",
-                            "blob-role-deleted", "builder-deallocate-submitted",
-                            "builder-retained", "builder-delete-submitted", "builder-retired"} | cvm_phases
-        if previous_phase in published_phases:
+        profile = load_azure_profile(record["profile"], root)
+        _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
+                 profile.builder_size == record["resources"].get("builder_size") and
+                 profile.cvm_size == record["resources"].get("cvm_size"),
+                 "resume profile subscription or VM sizes differ from saved run")
+        _require(record["resources"].get("secure_boot_certificate_sha256"),
+                 "saved run predates operator-local signing; start a fresh run")
+        cert_sha, cert_der = certificate_identity(profile, root)
+        _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
+                 "resume Secure Boot certificate differs from saved run")
+    except (Exception, KeyboardInterrupt) as error:
+        state.record_error(root, record, f"resume signing admission: {type(error).__name__}: {error}")
+        try:
+            account = azure.json("account", "show", timeout=60)
+            _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
+                     "Azure CLI subscription differs from the saved run")
+        except Exception as account_error:
+            state.record_error(root, record, f"cannot limit builder cost without Azure identity: {account_error}")
+            _log("Azure identity is unavailable or differs; restore the saved subscription, then inspect status and cleanup to stop owned compute.")
+            raise
+        _limit_failed_run(root, azure, record)
+        raise
+    try:
+        profile = replace(profile, location=record["location"])
+        archive = state.run_path(root, run_id) / "source.tar.gz"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        _require(digest == record["artifacts"]["source_archive_sha256"],
+                 "saved source archive differs from the builder source identity")
+        with tarfile.open(archive, "r:gz") as source:
+            _require("toolchain/secure-boot/Dockerfile.signer" in source.getnames(),
+                     "saved source predates operator-local signing; start a fresh run")
+            try:
+                service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+            except KeyError:
+                service = None
+            _require(service is not None,
+                     "saved source predates the managed Attestor service; start a fresh run")
+            service_sha = hashlib.sha256(service.read()).hexdigest()
+        saved_service = record["artifacts"].get("attestor_service_source_sha256")
+        _require(saved_service in (None, service_sha), "saved managed service digest differs")
+        record["artifacts"]["attestor_service_source_sha256"] = service_sha
+        state.save(root, record)
+        account = azure.json("account", "show", timeout=60)
+        _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
+                 "Azure CLI did not return this run's subscription")
+        revocation = (record.get("failure_blob_role_revocation") or {}).get("status")
+        _require(revocation not in {"submitted", "unconfirmed-create"},
+                 "temporary Blob role creation/deletion is unconfirmed; inspect status and cleanup")
+        _require(revocation != "verified" or previous_phase in PUBLISHED_RESUME_PHASES,
+                 "temporary Blob role was revoked after failure; inspect status, cleanup and start a fresh run")
+        if previous_phase in PUBLISHED_RESUME_PHASES:
             # The Blob was fully verified before the conditional Gallery PUT.
             # No builder restart or repeated upload is needed from this point.
             if previous_phase not in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
@@ -240,7 +270,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
                 _account_preflight(azure, profile, builder_required=False)
             _group_readback(azure, record, "image")
             _recover_gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"))
-            if previous_phase in cvm_phases:
+            if previous_phase in CVM_RESUME_PHASES:
                 _builder_retirement_readback(azure, record)
                 _group_readback(azure, record, "cvm")
                 if previous_phase == "cvm-group-create-submitted":
@@ -279,14 +309,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
         _require(source_digest == digest, "builder source archive differs from the saved run")
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume setup: {type(error).__name__}: {error}")
-        try:
-            _deallocate_failed_builder(root, azure, record)
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
-        try:
-            _deallocate_failed_cvm(root, azure, record)
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"CVM deallocation unresolved: {deallocation_error}")
+        _limit_failed_run(root, azure, record)
         raise
     try:
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
@@ -353,17 +376,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume: {type(error).__name__}: {error}")
         _log(f"Run {run_id} recovery stopped in phase {record['phase']}: {error}")
-        try:
-            _deallocate_failed_builder(root, azure, record)
-            if record.get("builder_failure_deallocation") == "verified":
-                _log("Builder deallocation verified to limit compute cost.")
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"builder deallocation unresolved: {deallocation_error}")
-            _log("Builder deallocation is unresolved; inspect the exact builder group.")
-        try:
-            _deallocate_failed_cvm(root, azure, record)
-        except Exception as deallocation_error:
-            state.record_error(root, record, f"CVM deallocation unresolved: {deallocation_error}")
+        _limit_failed_run(root, azure, record)
         _log("Inspect the exact owned groups before another recovery or cleanup.")
         raise
 

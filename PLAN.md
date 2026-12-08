@@ -111,7 +111,9 @@ submitted Gallery PUT is read back against the saved request and is never
 replayed. A missing or incomplete resource after an uncertain submission
 requires `status`, explicit cleanup and a fresh run. Submitted VM start,
 deallocation and group/role deletion are not resent without confirmed readback.
-A resumed CVM must match
+Failure handling revokes the exact temporary builder Blob grant; pre-publication
+resume after revocation requires cleanup and a fresh run; cleanup removes
+that run's builder group. A resumed CVM must match
 the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
 `status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.

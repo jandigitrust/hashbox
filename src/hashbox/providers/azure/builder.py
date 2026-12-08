@@ -337,6 +337,66 @@ def _builder_retirement_readback(azure: AzureCLI, record: dict) -> None:
              "retained builder is not deallocated before CVM recovery")
 
 
+def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Remove only this run's exact temporary data-plane grant after failure."""
+    assignment = record["resources"].get("blob_role_assignment_id")
+    if not assignment and record["phase"] != "blob-role-create-submitted":
+        return
+    _group_readback(azure, record, "image")
+    storage_id = record["resources"]["storage_account_id"]
+    principal = record["resources"]["builder_principal_id"]
+    _require(storage_id.casefold().startswith(
+                 record["groups"]["image"]["id"].casefold() +
+                 "/providers/microsoft.storage/storageaccounts/"),
+             "builder Blob role scope differs from owned image group")
+    storage = azure.json("storage", "account", "show", "--ids", storage_id)
+    _require(storage.get("id", "").casefold() == storage_id.casefold() and
+             (storage.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
+             (storage.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "builder Blob role storage ownership differs")
+
+    def exact_assignment() -> list[dict]:
+        listed = azure.json("role", "assignment", "list", "--scope", storage_id,
+                            "--assignee-object-id", principal,
+                            "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+        _require(isinstance(listed, list), "builder Blob role readback is invalid")
+        return [item for item in listed if
+                (assignment is None or item.get("id", "").casefold() == assignment.casefold()) and
+                item.get("id", "").casefold().startswith(
+                    (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()) and
+                item.get("scope", "").casefold() == storage_id.casefold() and
+                item.get("principalId", "").casefold() == principal.casefold() and
+                item.get("roleDefinitionId", "").casefold().endswith(
+                    "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
+    found = exact_assignment()
+    _require(len(found) <= 1, "builder Blob role is ambiguous")
+    if assignment is None:
+        if not found:
+            # A lost create reply and an empty list do not prove the grant
+            # cannot appear later. Require cleanup instead of resuming.
+            record["failure_blob_role_revocation"] = {"status": "unconfirmed-create",
+                                                      "storage_id": storage_id}
+            state.save(root, record)
+            return
+        assignment = found[0]["id"]
+        record["resources"]["blob_role_assignment_id"] = assignment
+        state.save(root, record)
+    pending = (record.get("failure_blob_role_revocation") or {}).get("status") == "submitted"
+    if found:
+        _require(not pending and record["phase"] != "blob-role-delete-submitted",
+                 "submitted Blob role deletion is unconfirmed; inspect status and cleanup")
+        record["failure_blob_role_revocation"] = {"status": "submitted", "assignment_id": assignment}
+        state.save(root, record)
+        azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+        _require(not exact_assignment(), "builder Blob role deletion is not yet confirmed")
+    else:
+        _require(pending or record["phase"] == "blob-role-delete-submitted",
+                 "builder Blob role disappeared before deletion checkpoint")
+    record["resources"].pop("blob_role_assignment_id", None)
+    record["failure_blob_role_revocation"] = {"status": "verified", "assignment_id": assignment}
+    state.save(root, record)
+
+
 def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> None:
     group = record["groups"]["builder"]["name"]
     if not azure.group_exists(group):
@@ -352,6 +412,13 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         vm = owned[0] if owned else None
     if not vm:
         return
+    observed = azure.json("vm", "show", "--resource-group", group, "--name", vm, timeout=90)
+    _require(observed.get("id", "").casefold() ==
+             (record["groups"]["builder"]["id"] +
+              "/providers/Microsoft.Compute/virtualMachines/" + vm).casefold() and
+             (observed.get("tags") or {}).get("hashbox_demo_run") == _owner(record) and
+             (observed.get("tags") or {}).get("hashbox_demo_role") == "builder",
+             "failed builder VM identity or ownership differs")
     view = azure.json("vm", "get-instance-view", "--resource-group", group,
                       "--name", vm, timeout=90)
     if "PowerState/deallocated" in power_codes(view):
