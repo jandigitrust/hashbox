@@ -17,12 +17,16 @@ Run the controller from a macOS or Linux machine with:
   checked-in lock file;
 - Git, for cloning this checkout and checking the selected Attestor source;
 - OpenSSH client tools: `ssh`, `scp`, `ssh-keygen` and `ssh-keyscan`;
+- OpenSSL and either local `sbsign` or Docker for signing a bounded EFI entry;
 - outbound HTTPS to Azure, the Azure retail-price API and the OpenTofu provider
   registry, plus SSH access to the builder and CVM public IPs on port 22.
 
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
-own Azure CLI session. A local OCI builder is needed only if you later build
+own Azure CLI session. On macOS, Docker builds a small signer tool once and
+runs it without network access while the private key is mounted read-only;
+neither the Guix image nor the Linux kernel is built locally. A local OCI
+builder is otherwise needed only if you later build
 the separate [hello service](services/oci-hello/README.md). The Azure builder builds Attestor with Docker Buildx
 on native `linux/amd64` before building Guix; it needs access to GitHub, the
 pinned base images and the Rust package registry. The optional standalone
@@ -48,7 +52,8 @@ a region reported ready can still reject a deployment.
 **This run creates billable Azure resources.** The builder is retained
 deallocated by default so the next compatible run can reuse its Guix store.
 Its disk and public IP remain billable. `--delete-builder` creates a fresh
-builder and removes it after publication; `--fresh-builder` creates a new
+builder and removes it after Blob staging, before Gallery publication;
+`--fresh-builder` creates a new
 retained builder. The image and CVM groups remain until explicit cleanup. Each
 extra instance adds a VM, disk, public IP and network resources. Disks,
 public IPs, Blob storage, Gallery replicas and transfer can add to the VM
@@ -110,6 +115,24 @@ fi
 chmod 600 "$HOME/.ssh/hashbox-demo" .local/profiles/dev.toml
 ```
 
+Create a separate Secure Boot signing identity on your local machine. Keep
+`db.key` outside the checkout; its private bytes never go to Azure. Keep the
+same identity for later runs if you want them to use the same certificate.
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/hashbox/secure-boot"
+chmod 700 "$HOME/.config/hashbox/secure-boot"
+if [ ! -e "$HOME/.config/hashbox/secure-boot/db.key" ] &&
+   [ ! -e "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+  openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
+    -keyout "$HOME/.config/hashbox/secure-boot/db.key" \
+    -out "$HOME/.config/hashbox/secure-boot/db.pem" \
+    -days 3650 -subj '/CN=HashBox Secure Boot'
+fi
+chmod 600 "$HOME/.config/hashbox/secure-boot/db.key"
+```
+
 Edit `.local/profiles/dev.toml`:
 
 | Field | What to enter |
@@ -121,6 +144,8 @@ Edit `.local/profiles/dev.toml`:
 | `deployment.vm_size` | A Confidential VM size available in the region. |
 | `access.ssh_public_key` | Path to the `.pub` file; the matching owner-only private key must be beside it without `.pub`. |
 | `access.ssh_source` | Your current public IPv4 address with `/32`, for example `203.0.113.10/32`. You can check the address with `curl -4 https://api.ipify.org`. |
+| `secure_boot.private_key` | `~/` or absolute path to your owner-only local signing key outside the checkout. |
+| `secure_boot.certificate` | Path to the matching local PEM certificate; its public DER form is enrolled in the Gallery UEFI `db`. |
 
 The sample VM sizes are illustrative; Azure availability and quota are checked
 for the selected subscription. The profile file must be owned by the operator
@@ -181,8 +206,10 @@ are saved in `.local/demo-runs/RUN_ID/run.json` before Azure effects. Builder
 and image groups receive separate generated names. `run` displays the run ID,
 names and compute prices before creating the builder. Local records and request
 bodies go under `.local/demo-runs/` and are excluded from source archives. The
-run signs the VHD, verifies the staged
-Blob byte-for-byte, publishes an exact Gallery version with one conditional
+run transfers only the bounded unsigned EFI/UKI from builder to operator,
+signs it locally, returns the signed entry and public certificate, then derives
+the signed VHD on builder. The private key never leaves the local machine.
+It verifies the staged Blob byte-for-byte and publishes an exact Gallery version with one conditional
 REST PUT, deploys the CVM, and finishes only after Azure configuration and the
 guest Secure Boot, UEFI db and TPM checks pass. The image build includes the
 pinned Attestor OCI artifact and IMA configuration. Shepherd starts that

@@ -11,7 +11,8 @@ guest.
 Keep one operator journey in Python, Guix and Azure:
 
 ```text
-local Python CLI -> owned Azure builder -> Guix Gen2 VHD -> signed VHD
+local Python CLI -> owned Azure builder -> Guix Gen2 VHD -> unsigned EFI/UKI
+                 -> operator-local signing -> signed EFI/UKI -> builder VHD
                  -> private Page Blob -> exact Gallery version -> first CVM
                                                        -> optional more CVMs
 ```
@@ -34,8 +35,8 @@ does not change an existing Gallery version. Shepherd starts the embedded
 collector on every guest boot; the CLI saves its OCI digest and readiness
 readback for each newly created CVM. Evidence appraisal is outside HashBox.
 
-Keep the pinned Guix image inputs, post-build disposable Secure Boot signing
-key, private Blob byte readback, exact resource group ownership, cost display
+Keep the pinned Guix image inputs, operator-local Secure Boot private key,
+private Blob byte readback, exact resource group ownership, cost display
 and explicit cleanup. Do not add a test suite, QEMU, guard, Trusted Launch
 probe or generic workflow engine. The CLI does not appraise evidence or claim
 attestation. The Gallery definition's
@@ -68,7 +69,8 @@ root and owner-only run state.
 
 The profile names one subscription, region, builder and CVM size, exact
 Ubuntu builder image version or an admitted resolution, SSH public-key file
-and operator IPv4 `/32`. `hashbox.toml` remains only the project root marker.
+and operator IPv4 `/32`, plus local Secure Boot key and public certificate
+paths. `hashbox.toml` remains only the project root marker.
 No SSH-agent or default-key selection is used.
 Azure CLI and OpenTofu calls receive the profile's explicit subscription ID;
 the Azure CLI default subscription need not match.
@@ -114,24 +116,26 @@ Owner-only run records and request bodies remain under `.local/`.
    its SSH host key, upload the
    exact archive, install Guix and Azure CLI, build the pinned Attestor OCI
    archive on the builder, and build the raw and fixed VHD with it embedded.
-3. After the build finishes, sign the default EFI entry with a disposable key
-   in builder tmpfs. Verify the signed VHD and public UEFI DB certificate,
-   record their SHA-256 values, and verify private key workspace removal.
+3. After the build finishes, derive the bounded unsigned EFI entry on builder,
+   verify its transfer hash, and sign it locally with the operator's key.
+   Return only the signed entry and public certificate; verify both before
+   deriving the signed VHD. Record their SHA-256 values. The VHD stays on builder.
 4. Create the private image group and staging account. Give the builder only
    the temporary Blob role, upload the signed VHD as a Page Blob, download it
    on the builder and match the full SHA-256 and size.
-5. Create Gallery and image definition with their retained ARM templates.
-   Confirm the definition's exact ID, ownership and security feature. Save
+5. Remove the temporary Blob role and deallocate the builder after Blob
+   staging. By default it remains deallocated; `--delete-builder` removes a
+   fresh builder group instead.
+6. Create Gallery and image definition with their retained ARM templates.
+   Confirm the definition’s exact ID, ownership and security feature. Save
    the version `1.0.0` REST request body and SHA-256 in the owner-only run
    directory. Record the exact version ID and a submission checkpoint, then
    send one Compute REST `2025-12-03` PUT with `If-None-Match: *`.
-6. Wait a bounded period for `Succeeded`, then read the exact version ID,
+7. Wait a bounded period for `Succeeded`, then read the exact version ID,
    tags, source Blob and UEFI settings. A missing `securityProfile` requires
    the guest proof; an explicitly different certificate blocks the run.
-   An uncertain PUT reply is never retried automatically.
-7. Remove the temporary Blob role and deallocate the builder by default.
-   `--delete-builder` removes a fresh builder group instead. Create one owned CVM
-   group, deploy the CVM from the exact version, and verify Azure reports
+   An uncertain PUT reply is never retried automatically. Create one owned
+   CVM group, deploy the CVM from the exact version, and verify Azure reports
    `ConfidentialVM`, `VMGuestStateOnly`, Secure Boot, vTPM and running power.
    Pin the guest SSH key against Azure serial output and parse its UEFI db
    for the exact DER certificate SHA-256. Confirm Secure Boot and TPM 2.0.

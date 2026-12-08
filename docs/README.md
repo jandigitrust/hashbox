@@ -7,7 +7,7 @@ Python-oriented directories:
 | --- | --- | --- |
 | Operator entry | `bin/setup-venv`, `bin/hashbox`, `src/hashbox/cli/` | Local CLI setup, regional quota discovery, run, instance inventory and lifecycle, resume and cleanup. |
 | Project and profile | `src/hashbox/project/`, `hashbox.toml` | Project root marker and owner-only Azure profile reader. |
-| Build and transfer | `src/hashbox/build/`, `backends/guix/`, `toolchain/` | Bounded source archive, SSH transport, Guix image and Secure Boot VHD derivation. |
+| Build and transfer | `src/hashbox/build/`, `backends/guix/`, `toolchain/` | Bounded source archive, SSH transport, Guix image, operator-local EFI signing and builder VHD derivation. |
 | Azure provider | `src/hashbox/providers/azure/`, `infra/providers/azure/` | Admission, resources, builder, conditional REST Gallery publication and CVM instance management. |
 | Selected application | `services/oci-hello/`, `toolchain/oci/` | One OCI hello image, guest bundle preparation and `crun` launch. |
 | Run state | `src/hashbox/operation/` | Exact local run record and ownership checks. |

@@ -11,9 +11,11 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
 import time
 
 from hashbox.build.remote import RemoteSSH, pinned_host_key
+from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .cli import AzureCLI, power_codes
@@ -134,7 +136,7 @@ def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: d
     _log("Building the Guix raw image and fixed VHD on the builder...")
     _finish_existing_build(root, record, remote)
     state.advance(root, record, "base-vhd-built")
-    return _sign_base_vhd(root, record, remote, remote_sha)
+    return _sign_base_vhd(root, profile, record, remote, remote_sha)
 
 
 def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None:
@@ -157,15 +159,52 @@ def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None
     state.save(root, record)
 
 
-def _sign_base_vhd(root: Path, record: dict, remote: RemoteSSH,
+def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: RemoteSSH,
                    remote_sha: str) -> tuple[dict, str]:
     workdir = _workdir(record)
     base = f"{workdir}/dist/HashBox-azure-gen2-x86_64.vhd"
-    _log("Signing the default EFI entry with a disposable builder tmpfs key...")
+    _log("Transferring the unsigned EFI entry for local signing; the VHD stays on the builder...")
     signed_output = f"{workdir}/dist/secure-boot"
+    signing_dir = f"{workdir}/dist/signing-{record['run_id']}"
+    unsigned_remote = signing_dir + "/unsigned.efi"
+    signed_remote = signing_dir + "/signed.efi"
+    certificate_remote = signing_dir + "/certificate.pem"
+    cert_sha, local_der = certificate_identity(profile, root)
+    _require(record["resources"].get("secure_boot_certificate_sha256") == cert_sha,
+             "Secure Boot certificate differs from the saved run")
+    state.advance(root, record, "unsigned-entry-prepare-submitted")
+    remote.run(["mkdir", "-m", "700", signing_dir], timeout=60)
+    extract = (f"cd {workdir} && ./backends/guix/guix.sh shell --pure "
+               f"-m backends/guix/manifests/secure-boot-tools.scm -- "
+               f"python3 -I -B toolchain/secure-boot/uki.py "
+               f"--source-artifact {base} --output {unsigned_remote}")
+    remote.run(["sh", "-c", extract], timeout=600)
+    unsigned_size = int(remote.run(["stat", "-c", "%s", unsigned_remote], timeout=60))
+    _require(0 < unsigned_size <= 64 * 1024 * 1024, "unsigned EFI entry exceeds its source bound")
+    unsigned_sha = remote.run(["sha256sum", unsigned_remote], timeout=60).split()[0]
+    directory = state.run_path(root, record["run_id"])
+    with tempfile.TemporaryDirectory(prefix="sign-", dir=directory) as temporary:
+        unsigned = Path(temporary) / "unsigned.efi"
+        signed = Path(temporary) / "signed.efi"
+        remote.transfer(unsigned_remote, unsigned, download=True, timeout=300)
+        _require(unsigned.stat().st_size == unsigned_size and
+                 hashlib.sha256(unsigned.read_bytes()).hexdigest() == unsigned_sha,
+                 "transferred unsigned EFI entry differs from builder")
+        record["artifacts"]["unsigned_efi_sha256"] = unsigned_sha
+        state.advance(root, record, "unsigned-entry-downloaded")
+        sign(profile, root, unsigned, signed)
+        signed_sha = hashlib.sha256(signed.read_bytes()).hexdigest()
+        record["artifacts"]["signed_efi_sha256"] = signed_sha
+        state.advance(root, record, "signed-entry-upload-submitted")
+        remote.transfer(signed, signed_remote, timeout=300)
+        remote.transfer(profile.secure_boot_certificate, certificate_remote, timeout=60)
+    _require(remote.run(["sha256sum", signed_remote], timeout=60).split()[0] == signed_sha,
+             "builder signed EFI entry differs from the locally signed file")
+    _log("Embedding the locally signed EFI entry in the builder VHD...")
     sign_command = (
         f"cd {workdir} && "
-        f"./toolchain/secure-boot/run-demo.sh {base} {remote_sha} {signed_output}"
+        f"./toolchain/secure-boot/run-demo.sh {base} {remote_sha} {signed_output} "
+        f"{signed_remote} {certificate_remote}"
     )
     remote.run_logged(f"secure-boot-{record['run_id']}", sign_command, timeout=3600)
     metadata_text = remote.run(["cat", f"{signed_output}/metadata.json"], timeout=60)
@@ -185,8 +224,8 @@ def _sign_base_vhd(root: Path, record: dict, remote: RemoteSSH,
     certificate = base64.b64decode(cert_b64, validate=True)
     _require(hashlib.sha256(certificate).hexdigest() == metadata.get("uefi_db_certificate_sha256"),
              "public UEFI DB certificate differs from signed VHD metadata")
-    remaining = remote.run(["sh", "-c", "find /dev/shm -maxdepth 1 -name 'hashbox-demo-sign.*' -print"], timeout=60)
-    _require(not remaining, "disposable signing-key workspace remains on the builder")
+    _require(certificate == local_der and metadata.get("signed_efi_entry_sha256") == signed_sha,
+             "builder VHD differs from the locally signed EFI entry or public certificate")
     record["artifacts"].update(metadata)
     state.advance(root, record, "signed-vhd-ready")
     return metadata, cert_b64

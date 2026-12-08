@@ -37,6 +37,8 @@ class AzureProfile:
     ssh_public_key: str
     ssh_private_key: Path
     ssh_source_cidr: str
+    secure_boot_key: Path | None
+    secure_boot_certificate: Path | None
 
 
 def _read_toml(path: Path) -> dict:
@@ -96,6 +98,13 @@ def load_azure_profile(name: str, root: Path | None = None) -> AzureProfile:
             image_version = _string(image_version, IMAGE_VERSION, "builder image version")
         key_path = Path(access["ssh_public_key"]).expanduser()
         key = from_file(key_path)
+        secure_boot = data.get("secure_boot", {})
+        if not isinstance(secure_boot, dict):
+            raise ConfigError("secure_boot must be a table")
+        signing_key = (Path(secure_boot["private_key"]).expanduser()
+                       if "private_key" in secure_boot else None)
+        signing_certificate = (Path(secure_boot["certificate"]).expanduser()
+                               if "certificate" in secure_boot else None)
     except (KeyError, TypeError, ValueError, OSError) as error:
         raise ConfigError(f"Azure profile is incomplete or invalid: {error}") from error
     if key.key_type not in {"ssh-ed25519", "ssh-rsa"} or not str(key_path).endswith(".pub"):
@@ -131,4 +140,6 @@ def load_azure_profile(name: str, root: Path | None = None) -> AzureProfile:
         ssh_public_key=key.public_key,
         ssh_private_key=private,
         ssh_source_cidr=cidr,
+        secure_boot_key=signing_key,
+        secure_boot_certificate=signing_certificate,
     )

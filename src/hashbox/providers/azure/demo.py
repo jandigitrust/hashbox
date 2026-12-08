@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from hashbox.build.remote import RemoteSSH
+from hashbox.build.signing import certificate_identity
 from hashbox.build.source_archive import create as create_archive
 from hashbox.operation import state
 from hashbox.project.config import load_azure_profile
@@ -54,6 +55,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     verify_arm_templates(root)
     advise_attestor(root, operation="new image build")
     profile = load_azure_profile(profile_name, root)
+    certificate_sha, _ = certificate_identity(profile, root)
     if region is not None:
         _require(re.fullmatch(r"[a-z0-9-]+", region) is not None, "invalid Azure region")
         profile = replace(profile, location=region)
@@ -83,6 +85,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
                           location=profile.location, profile=profile.name,
                           cvm_group=group, instance_name=name)
     record["resources"]["builder_image_version"] = profile.builder_image_version
+    record["resources"]["secure_boot_certificate_sha256"] = certificate_sha
     record["resources"]["builder_size"] = profile.builder_size
     record["resources"]["builder_ssh_public_key_sha256"] = key_sha
     record["resources"]["builder_workdir"] = f"/home/hashbox-builder/project-{record['run_id']}"
@@ -131,8 +134,8 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
         _staging(root, azure, record)
         _grant_builder_blob(root, azure, record)
         _stage_blob(root, profile, record)
-        _gallery(root, azure, record, cert_b64)
         _retire_builder(root, azure, record, delete_builder=delete_builder)
+        _gallery(root, azure, record, cert_b64)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
@@ -179,6 +182,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
              profile.builder_size == record["resources"].get("builder_size") and
              profile.cvm_size == record["resources"].get("cvm_size"),
              "resume profile subscription or VM sizes differ from saved run")
+    if "secure_boot_certificate_sha256" in record["resources"]:
+        cert_sha, _ = certificate_identity(profile, root)
+        _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
+                 "resume Secure Boot certificate differs from saved run")
     profile = replace(profile, location=record["location"])
     archive = state.run_path(root, run_id) / "source.tar.gz"
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -238,7 +245,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _finish_existing_build(root, record, remote)
             state.advance(root, record, "base-vhd-built")
             _log("Existing Guix build produced a verified base VHD; continuing Secure Boot signing...")
-            metadata, cert_b64 = _sign_base_vhd(root, record, remote, digest)
+            metadata, cert_b64 = _sign_base_vhd(root, profile, record, remote, digest)
             _create_group(root, azure, record, "image")
             _staging(root, azure, record)
             _grant_builder_blob(root, azure, record)
@@ -254,16 +261,14 @@ def _resume_locked(root: Path, run_id: str) -> str:
             cert_b64 = remote.run(["base64", "-w0", signed + "/uefi-db.der"], timeout=60)
             _require(hashlib.sha256(base64.b64decode(cert_b64, validate=True)).hexdigest() ==
                      metadata.get("uefi_db_certificate_sha256"), "UEFI DB certificate differs")
-            remaining_keys = remote.run(
-                ["sh", "-c", "find /dev/shm -maxdepth 1 -name 'hashbox-demo-sign.*' -print"],
-                timeout=60,
-            )
-            _require(not remaining_keys,
-                     "signing key workspace remains on the builder")
+            if record["resources"].get("secure_boot_certificate_sha256"):
+                _require(metadata.get("uefi_db_certificate_sha256") ==
+                         record["resources"]["secure_boot_certificate_sha256"],
+                         "resumed VHD certificate differs from local signer")
         _stage_blob(root, profile, record)
-        _gallery(root, azure, record, cert_b64)
         _retire_builder(root, azure, record,
                         delete_builder=record.get("builder_disposition", "delete") == "delete")
+        _gallery(root, azure, record, cert_b64)
         _create_group(root, azure, record, "cvm")
         _deploy_cvm(root, profile, azure, record)
         _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")

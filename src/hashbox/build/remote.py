@@ -81,6 +81,24 @@ class RemoteSSH:
         if result.returncode:
             raise RemoteError(f"remote upload failed: {result.stderr[-700:]}")
 
+    def transfer(self, source: Path | str, destination: Path | str, *, download: bool = False,
+                 timeout: int = 180) -> None:
+        """Copy one named file through the pinned SSH connection."""
+        remote = source if download else destination
+        if (not isinstance(remote, str) or
+                not re.fullmatch(r"/home/hashbox-builder/[A-Za-z0-9_./-]+", remote) or
+                ".." in Path(remote).parts):
+            raise RemoteError("invalid remote transfer path")
+        origin = f"{self.user}@{self.public_ip}:{source}" if download else str(source)
+        target = str(destination) if download else f"{self.user}@{self.public_ip}:{destination}"
+        try:
+            result = subprocess.run(["scp", *self._options(), origin, target],
+                                    capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RemoteError("remote file transfer did not complete") from error
+        if result.returncode:
+            raise RemoteError(f"remote file transfer failed: {result.stderr[-700:]}")
+
 
 def pinned_host_key(azure: object, group: str, vm_name: str, public_ip: str, output: Path) -> None:
     """Take the host public key from Azure Run Command, never from SSH keyscan."""
