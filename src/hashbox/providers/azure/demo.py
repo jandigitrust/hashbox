@@ -83,11 +83,20 @@ def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict,
         record["pre_retirement_gallery_phase"] = resume_phase
     record["builder_retirement_before_gallery"] = True
     state.save(root, record)
-    _retire_builder(root, azure, record,
-                    delete_builder=record.get("builder_disposition", "delete") == "delete")
-    saved = record.pop("pre_retirement_gallery_phase", None)
+    delete_builder = record.get("builder_disposition", "delete") == "delete"
+    retired = (record["groups"]["builder"].get("deleted") is True if delete_builder else
+               record.get("builder_deallocation") == "verified")
+    if retired:
+        _builder_retirement_readback(azure, record)
+    else:
+        _retire_builder(root, azure, record, delete_builder=delete_builder)
+    saved = record.get("pre_retirement_gallery_phase")
     if saved is not None:
-        state.advance(root, record, saved)
+        restored = dict(record)
+        restored.pop("pre_retirement_gallery_phase")
+        state.advance(root, restored, saved)
+        record.clear()
+        record.update(restored)
 
 
 def regions(root: Path, profile_name: str) -> dict:
