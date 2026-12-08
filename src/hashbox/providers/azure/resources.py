@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from hashbox.operation import state
@@ -11,8 +12,9 @@ from .errors import _require
 
 
 def _json_file(path: Path, value: dict) -> None:
-    path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    path.chmod(0o600)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
 
 
 def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:
@@ -31,16 +33,36 @@ def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str
                 template: str, parameters: dict, *, timeout: int = 1800) -> dict:
     directory = state.run_path(root, record["run_id"])
     params_path = directory / f"{label}.parameters.json"
-    _json_file(params_path, {
+    request = {
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
         "contentVersion": "1.0.0.0",
         "parameters": {key: {"value": value} for key, value in parameters.items()},
-    })
+    }
+    group = record["groups"][role]["name"]
+    name = f"hbx-{label}-{record['run_id']}"
+    if params_path.exists() or params_path.is_symlink():
+        # The request may have been saved immediately before an interrupted
+        # submitted-phase checkpoint. An uncertain ARM write must be read back,
+        # never replayed with a newly written parameters file.
+        expected = (json.dumps(request, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        _require(params_path.is_file() and not params_path.is_symlink() and
+                 params_path.read_bytes() == expected,
+                 f"saved {label} ARM request differs from this run")
+        response = azure.json("deployment", "group", "show", "--resource-group", group,
+                              "--name", name, timeout=120)
+        properties = response.get("properties") if isinstance(response, dict) else None
+        _require(isinstance(properties, dict) and
+                 properties.get("parameters") == request["parameters"] and
+                 properties.get("provisioningState") == "Succeeded",
+                 f"saved {label} ARM deployment has not succeeded with these parameters")
+        state.advance(root, record, f"{label}-submitted")
+        return response
+    _json_file(params_path, request)
     state.advance(root, record, f"{label}-submitted")
     response = azure.json(
         "deployment", "group", "create",
-        "--resource-group", record["groups"][role]["name"],
-        "--name", f"hbx-{label}-{record['run_id']}",
+        "--resource-group", group,
+        "--name", name,
         "--template-file", str(root / template),
         "--parameters", f"@{params_path}",
         timeout=timeout,
