@@ -28,7 +28,8 @@ from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder
 from .cli import AzureCLI, power_codes
 from .cvm import _deallocate_failed_cvm, _deploy_cvm, attestor_status
 from .errors import DemoError, _log, _require
-from .gallery import _gallery, _grant_builder_blob, _stage_blob, _staging
+from .gallery import (_gallery, _grant_builder_blob, _recover_builder_blob_role,
+                      _recover_staging, _stage_blob, _staging)
 from .instances import (assert_owned_cvm_group, create_instance, delete_cvm_group,
                         delete_instance, list_instances, list_runs)
 from .resources import _create_group, _group_readback
@@ -178,7 +179,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
                                  "unsigned-entry-downloaded", "signed-entry-upload-submitted",
-                                 "signed-vhd-ready"},
+                                 "signed-vhd-ready", "image-group-create-submitted",
+                                 "image-group-created", "staging-submitted", "staging-created",
+                                 "blob-role-create-submitted"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
     profile = load_azure_profile(record["profile"], root)
@@ -261,8 +264,22 @@ def _resume_locked(root: Path, run_id: str) -> str:
         else:
             if previous_phase == "signed-vhd-ready":
                 _create_group(root, azure, record, "image")
+            else:
+                # A lost Azure reply may have left a group or deployment behind.
+                # Read back the exact owned resource instead of replaying its write.
+                _group_readback(azure, record, "image")
+                if previous_phase == "image-group-create-submitted":
+                    state.advance(root, record, "image-group-created")
+            if previous_phase in {"signed-vhd-ready", "image-group-create-submitted",
+                                  "image-group-created"}:
                 _staging(root, azure, record)
+            else:
+                _recover_staging(root, azure, record)
+            if previous_phase in {"signed-vhd-ready", "image-group-create-submitted",
+                                  "image-group-created", "staging-submitted", "staging-created"}:
                 _grant_builder_blob(root, azure, record)
+            else:
+                _recover_builder_blob_role(root, azure, record)
             _group_readback(azure, record, "image")
             metadata = record["artifacts"]
             _require(metadata.get("schema") == "hashbox.demo-secure-boot/v1" and

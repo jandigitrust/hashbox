@@ -7,9 +7,10 @@ current source revision has not completed a fresh end-to-end live run.
 Keep Azure credentials, private keys, local profile state and unredacted logs
 outside the publishable source. The UEFI DB signing key stays in an owner-only
 file on the operator machine. The pinned local Docker tool parses the bounded
-EFI/UKI with a throwaway key. Local OpenSSL sees only the small Authenticode
-digest content and signs it with the operator key; Docker never mounts that key.
-Docker attaches and verifies the resulting signature. Only the signed EFI
+read-only EFI/UKI with a throwaway key. The host independently checks the
+Authenticode SHA-256 digest and final executable bytes against the downloaded
+EFI. Local OpenSSL signs only the small digest content with the operator key;
+Docker never mounts that key. Only the signed EFI
 and a freshly encoded public certificate return to Azure; the VHD remains on
 the builder. This path trusts the builder to produce the intended unsigned
 EFI/UKI. Transfer hashes and local signing do not independently prove build

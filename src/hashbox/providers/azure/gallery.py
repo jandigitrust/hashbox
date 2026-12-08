@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 import time
 
@@ -17,22 +18,34 @@ from .resources import _deployment, _json_file
 
 
 def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
-    group = record["groups"]["image"]["name"]
     account = f"hbxd{record['run_id']}"
-    blob_name = f"hashbox-demo-{record['run_id']}.vhd"
     tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "image"}
     _log("Creating private VHD staging storage...")
     response = _deployment(root, azure, record, "image", "staging",
                            "infra/providers/azure/cvm/staging.arm.json",
                            {"storageAccountName": account, "location": record["location"], "resourceTags": tags})
+    _staging_readback(root, azure, record, response)
+
+
+def _staging_readback(root: Path, azure: AzureCLI, record: dict, response: dict,
+                      *, checkpoint: bool = True) -> None:
+    group = record["groups"]["image"]["name"]
+    account = f"hbxd{record['run_id']}"
+    blob_name = f"hashbox-demo-{record['run_id']}.vhd"
+    _require((response.get("properties") or {}).get("provisioningState") == "Succeeded",
+             "staging deployment has not succeeded; retry readback later")
     outputs = response["properties"].get("outputs") or {}
     storage_id = outputs.get("storageAccountId", {}).get("value")
     endpoint = outputs.get("blobEndpoint", {}).get("value")
-    _require(isinstance(storage_id, str) and storage_id.lower().endswith(f"/storageaccounts/{account}"),
+    expected_id = record["groups"]["image"]["id"] + f"/providers/Microsoft.Storage/storageAccounts/{account}"
+    _require(isinstance(storage_id, str) and storage_id.casefold() == expected_id.casefold(),
              "staging storage account ID differs")
     _require(endpoint == f"https://{account}.blob.core.windows.net/", "staging Blob endpoint differs")
     observed = azure.json("storage", "account", "show", "--resource-group", group, "--name", account)
-    _require(observed.get("id", "").casefold() == storage_id.casefold(), "staging storage ID readback differs")
+    _require(observed.get("id", "").casefold() == storage_id.casefold() and
+             (observed.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
+             (observed.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "staging storage identity or ownership tags differ")
     _require(observed.get("allowBlobPublicAccess") is False and observed.get("allowSharedKeyAccess") is True,
              "staging storage access policy differs from the private Gallery-import route")
     container = azure.json("storage", "container-rm", "show", "--resource-group", group,
@@ -40,7 +53,29 @@ def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
     _require((container.get("publicAccess") or "None").casefold() == "none", "staging container is public")
     record["resources"].update(storage_account_name=account, storage_account_id=storage_id,
                                blob_name=blob_name, blob_uri=endpoint + "vhds/" + blob_name)
-    state.advance(root, record, "staging-created")
+    if checkpoint:
+        state.advance(root, record, "staging-created")
+
+
+def _recover_staging(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Read the exact submitted deployment; never replay an uncertain ARM write."""
+    directory = state.run_path(root, record["run_id"])
+    params = directory / "staging.parameters.json"
+    _require(params.is_file(), "saved staging request is missing")
+    saved = json.loads(params.read_text(encoding="utf-8"))["parameters"]
+    expected = {"storageAccountName": f"hbxd{record['run_id']}",
+                "location": record["location"],
+                "resourceTags": {"hashbox_demo_run": record["run_id"],
+                                 "hashbox_demo_role": "image"}}
+    _require(saved == {key: {"value": value} for key, value in expected.items()},
+             "saved staging request differs from this run")
+    response = azure.json("deployment", "group", "show", "--resource-group",
+                          record["groups"]["image"]["name"], "--name",
+                          f"hbx-staging-{record['run_id']}")
+    _require((response.get("properties") or {}).get("parameters") == saved,
+             "Azure staging deployment parameters differ from the saved request")
+    _staging_readback(root, azure, record, response,
+                      checkpoint=record["phase"] in {"staging-submitted", "staging-created"})
 
 
 def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -56,8 +91,36 @@ def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
     _require(isinstance(assignment_id, str) and assignment_id.casefold().startswith(
              (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
              "builder Blob role assignment readback differs")
-    _require(assignment.get("principalId", "").casefold() == principal.casefold(),
-             "builder Blob role principal differs")
+    _require(assignment.get("principalId", "").casefold() == principal.casefold() and
+             assignment.get("scope", "").casefold() == storage_id.casefold() and
+             assignment.get("roleDefinitionId", "").casefold().endswith(
+                 "/ba92f5b4-2d11-453d-a403-e96b0029c9fe"),
+             "builder Blob role principal, scope or definition differs")
+    record["resources"]["blob_role_assignment_id"] = assignment_id
+    state.advance(root, record, "blob-role-created")
+
+
+def _recover_builder_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Accept only the one exact role assignment created for this builder."""
+    storage_id = record["resources"]["storage_account_id"]
+    principal = record["resources"]["builder_principal_id"]
+    assignments = azure.json("role", "assignment", "list", "--scope", storage_id,
+                             "--assignee-object-id", principal,
+                             "--fill-principal-name", "false",
+                             "--fill-role-definition-name", "false")
+    _require(isinstance(assignments, list), "Blob role assignment readback is invalid")
+    matches = [item for item in assignments if
+               item.get("scope", "").casefold() == storage_id.casefold() and
+               item.get("principalId", "").casefold() == principal.casefold() and
+               item.get("roleDefinitionId", "").casefold().endswith(
+                   "/ba92f5b4-2d11-453d-a403-e96b0029c9fe") and
+               item.get("id", "").casefold().startswith(
+                   (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold())]
+    _require(len(matches) == 1, "expected one exact builder Blob role; inspect before retry")
+    assignment_id = matches[0]["id"]
+    saved = record["resources"].get("blob_role_assignment_id")
+    _require(saved is None or saved.casefold() == assignment_id.casefold(),
+             "builder Blob role differs from saved assignment")
     record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-created")
 

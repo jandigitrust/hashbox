@@ -2,7 +2,7 @@
 
 The checkout launcher `bin/hashbox` and virtual-environment launcher
 `.venv/bin/hashbox` enter the Python CLI in `src/hashbox/cli/`. The supported
-commands are read-only `regions` and `list`, `run`, bounded builder `resume`,
+commands are read-only `regions` and `list`, `run`, bounded builder and staging `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
 and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
 source artifact; `attestor status` refreshes one guest's collector readback.
@@ -34,9 +34,9 @@ for prerequisites.
 
 The builder receives a bounded, history-free source archive and builds a Guix
 Azure Gen2 VHD. The bounded unsigned EFI/UKI travels to the operator machine.
-Docker parses it with a throwaway key; local OpenSSL signs only the bounded
-Authenticode content with an owner-only private key outside the checkout.
-Docker attaches and verifies that signature. Only
+Docker parses a read-only copy with a throwaway key. The host checks the
+Authenticode digest and final PE bytes against the original; local OpenSSL
+signs only the bounded digest content with an owner-only private key. Only
 the signed entry and a freshly encoded public certificate return to the builder;
 the large VHD stays there. Transfer hashes prove byte identity, while the
 operator trusts the builder to produce the intended EFI/UKI. The builder

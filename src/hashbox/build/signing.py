@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import ssl
+import struct
 import stat
 import subprocess
 import tempfile
@@ -24,8 +25,10 @@ def _openssl(*arguments: str, input: bytes | None = None) -> bytes:
     try:
         result = subprocess.run(["openssl", *arguments], input=input, capture_output=True,
                                 timeout=20, check=True)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise SigningError("local Secure Boot key or certificate is invalid") from error
+    except subprocess.CalledProcessError as error:
+        raise SigningError(f"local OpenSSL {arguments[0]} failed (exit {error.returncode})") from error
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SigningError(f"local OpenSSL {arguments[0]} could not complete") from error
     return result.stdout
 
 
@@ -115,8 +118,87 @@ def _indirect_content(signature: bytes, expected_tag: int) -> tuple[int, bytes]:
     return offset, signature[start:end]
 
 
+
+def _image_digest(unsigned: bytes) -> tuple[int, bytes]:
+    """Check the unsigned PE layout and hash exactly its contiguous image bytes."""
+    if not 512 <= len(unsigned) <= 64 * 1024 * 1024 or unsigned[:2] != b"MZ":
+        raise SigningError("unsigned EFI is not a bounded PE image")
+    pe = struct.unpack_from("<I", unsigned, 60)[0]
+    if pe < 64 or pe + 24 + 152 > len(unsigned) or unsigned[pe:pe + 4] != b"PE\0\0":
+        raise SigningError("invalid EFI PE header")
+    optional = pe + 24
+    count = struct.unpack_from("<H", unsigned, pe + 6)[0]
+    optional_size = struct.unpack_from("<H", unsigned, pe + 20)[0]
+    if (struct.unpack_from("<H", unsigned, pe + 4)[0] != 0x8664 or
+            struct.unpack_from("<H", unsigned, optional)[0] != 0x20b or
+            optional_size < 152 or not 1 <= count <= 128 or
+            struct.unpack_from("<II", unsigned, optional + 144) != (0, 0)):
+        raise SigningError("unsigned EFI is not an unsigned AMD64 PE32+ image")
+    header_end = struct.unpack_from("<I", unsigned, optional + 60)[0]
+    section_start = optional + optional_size
+    if section_start + 40 * count > header_end or header_end > len(unsigned):
+        raise SigningError("EFI section table exceeds its headers")
+    ranges = []
+    for index in range(count):
+        section = section_start + 40 * index
+        size, offset = struct.unpack_from("<II", unsigned, section + 16)
+        if size:
+            ranges.append((offset, size))
+    cursor = header_end
+    for offset, size in sorted(ranges):
+        if offset != cursor or offset + size > len(unsigned):
+            raise SigningError("EFI sections are not contiguous")
+        cursor += size
+    if cursor != len(unsigned):
+        raise SigningError("EFI contains unhashed overlay or gaps")
+    digest = hashlib.sha256(unsigned[:optional + 64] +
+                            unsigned[optional + 68:optional + 144] +
+                            unsigned[optional + 152:]).digest()
+    return optional, digest
+
+
+def _content_digest(body: bytes) -> bytes:
+    # _indirect_content returns the SEQUENCE value, without its outer tag.
+    parts = _asn1_items(body, 0, len(body))
+    if len(parts) != 2 or parts[0][1] != 0x30 or parts[1][1] != 0x30:
+        raise SigningError("missing Authenticode digest")
+    digest_info = _asn1_items(body, parts[1][2], parts[1][3])
+    if len(digest_info) != 2 or digest_info[0][1] != 0x30 or digest_info[1][1] != 0x04:
+        raise SigningError("invalid Authenticode digest info")
+    algorithm = _asn1_items(body, digest_info[0][2], digest_info[0][3])
+    if not algorithm or algorithm[0][1] != 0x06 or body[algorithm[0][2]:algorithm[0][3]] != bytes.fromhex("608648016503040201"):
+        raise SigningError("Authenticode requires SHA-256")
+    digest = body[digest_info[1][2]:digest_info[1][3]]
+    if len(digest) != 32:
+        raise SigningError("invalid Authenticode SHA-256 length")
+    return digest
+
+
+def _verify_attached(unsigned: bytes, signed: bytes, signature: bytes, optional: int) -> None:
+    """Verify parser output against the original bytes without asking Docker."""
+    aligned = (len(unsigned) + 7) & ~7
+    if len(signed) < optional + 152:
+        raise SigningError("signed EFI header is truncated")
+    cert_offset, cert_size = struct.unpack_from("<II", signed, optional + 144)
+    expected_size = (8 + len(signature) + 7) & ~7
+    if cert_offset != aligned or cert_size != expected_size or len(signed) != aligned + cert_size:
+        raise SigningError("signed EFI certificate placement differs")
+    expected = bytearray(unsigned + b"\0" * (aligned - len(unsigned)))
+    observed = bytearray(signed[:aligned])
+    for value in (expected, observed):
+        value[optional + 64:optional + 68] = b"\0" * 4
+        value[optional + 144:optional + 152] = b"\0" * 8
+    if expected != observed:
+        raise SigningError("signed EFI differs from the original downloaded payload")
+    length, revision, kind = struct.unpack_from("<IHH", signed, aligned)
+    if (length != 8 + len(signature) or revision != 0x200 or kind != 0x2 or
+            signed[aligned + 8:aligned + length] != signature or
+            any(signed[aligned + length:])):
+        raise SigningError("attached certificate differs from locally signed content")
+
+
 def _docker_signer(image_id: str, work: Path, arguments: list[str], *,
-                   ephemeral: Path | None = None) -> None:
+                   ephemeral: Path | None = None, input_efi: Path | None = None) -> None:
     name = "hashbox-local-sign-" + secrets.token_hex(8)
     command = ["docker", "run", "--rm", "--name", name, "--network", "none",
                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -124,11 +206,15 @@ def _docker_signer(image_id: str, work: Path, arguments: list[str], *,
                "--mount", f"type=bind,src={work},dst=/work",]
     if ephemeral:
         command += ["--mount", f"type=bind,src={ephemeral},dst=/ephemeral,readonly"]
+    if input_efi:
+        command += ["--mount", f"type=bind,src={input_efi},dst=/input.efi,readonly"]
     command += [image_id, *arguments]
     try:
         subprocess.run(command, check=True, timeout=300, capture_output=True)
     except subprocess.CalledProcessError as error:
-        raise SigningError(f"EFI preparation failed (exit {error.returncode})") from error
+        detail = (error.stderr or b"").decode(errors="replace").strip().splitlines()[-1:]
+        reason = detail[0][-400:] if detail else "no diagnostic"
+        raise SigningError(f"EFI preparation failed (exit {error.returncode}): {reason}") from error
     except (OSError, subprocess.TimeoutExpired) as error:
         raise SigningError("EFI preparation timed out or could not start") from error
     finally:
@@ -149,9 +235,10 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
     _, certificate_der = certificate_identity(profile, root)
     if unsigned.parent != output.parent or unsigned.name != "unsigned.efi" or output.name != "signed.efi":
         raise SigningError("EFI signing files must use the owner-only run directory")
-    work = output.parent
+    original = unsigned.read_bytes()
+    optional, expected_digest = _image_digest(original)
     directory = root / "toolchain/secure-boot"
-    image_id_file = work / "signer-image-id"
+    image_id_file = output.parent / "signer-image-id"
     try:
         subprocess.run(["docker", "build", "--quiet", "--iidfile", str(image_id_file),
                         "-f", str(directory / "Dockerfile.signer"), str(directory)],
@@ -167,36 +254,51 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
     finally:
         image_id_file.unlink(missing_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="hashbox-throwaway-sign-") as temporary:
-        ephemeral = Path(temporary)
-        _openssl("req", "-new", "-x509", "-newkey", "rsa:3072", "-sha256", "-noenc",
-                 "-keyout", str(ephemeral / "key.pem"), "-out", str(ephemeral / "cert.pem"),
-                 "-days", "1", "-subj", "/CN=HashBox temporary digest extractor")
-        _docker_signer(image_id, work,
-                       ["sbsign", "--detached", "--key", "/ephemeral/key.pem",
-                        "--cert", "/ephemeral/cert.pem", "--output", "/work/temporary.pk7",
-                        "/work/unsigned.efi"], ephemeral=ephemeral)
-    _, body = _indirect_content((work / "temporary.pk7").read_bytes(), 0x30)
-    (work / "indirect.body").write_bytes(body)
-    (work / "certificate.pem").write_text(ssl.DER_cert_to_PEM_cert(certificate_der), encoding="ascii")
+    # Discard the parser's writable directory before using the operator key.
+    # This also prevents a parser-created symlink from becoming an OpenSSL path.
+    with tempfile.TemporaryDirectory(prefix="hashbox-parse-", dir=output.parent) as parser:
+        with tempfile.TemporaryDirectory(prefix="hashbox-throwaway-sign-") as throwaway:
+            ephemeral = Path(throwaway)
+            _openssl("req", "-new", "-x509", "-newkey", "rsa:3072", "-sha256", "-noenc",
+                     "-keyout", str(ephemeral / "key.pem"), "-out", str(ephemeral / "cert.pem"),
+                     "-days", "1", "-subj", "/CN=HashBox temporary digest extractor")
+            _docker_signer(image_id, Path(parser),
+                           ["sbsign", "--detached", "--key", "/ephemeral/key.pem",
+                            "--cert", "/ephemeral/cert.pem", "--output", "/work/temporary.pk7",
+                            "/input.efi"], ephemeral=ephemeral, input_efi=unsigned)
+        detached = Path(parser, "temporary.pk7")
+        if not stat.S_ISREG(detached.lstat().st_mode) or detached.stat().st_size > 64 * 1024:
+            raise SigningError("parser did not produce a bounded regular signature")
+        _, body = _indirect_content(detached.read_bytes(), 0x30)
+    if _content_digest(body) != expected_digest:
+        raise SigningError("parser Authenticode digest differs from the original EFI")
+    with tempfile.TemporaryDirectory(prefix="hashbox-sign-work-", dir=output.parent) as temporary:
+        work = Path(temporary)
+        (work / "indirect.body").write_bytes(body)
+        (work / "certificate.pem").write_text(ssl.DER_cert_to_PEM_cert(certificate_der), encoding="ascii")
 
-    # OpenSSL sees only the small Authenticode content, never the builder's EFI.
-    _openssl("cms", "-sign", "-binary", "-nodetach", "-md", "sha256",
-             "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-in", str(work / "indirect.body"),
-             "-outform", "DER", "-out", str(work / "signed.cms"),
-             "-signer", str(work / "certificate.pem"), "-inkey", str(key))
-    cms = bytearray((work / "signed.cms").read_bytes())
-    offset, content = _indirect_content(cms, 0x04)
-    if content != body:
-        raise SigningError("signed Authenticode content differs from the EFI digest")
-    cms[offset] = 0x30  # PKCS7 IDC is an ASN.1 SEQUENCE, not CMS's OCTET STRING.
-    (work / "signature.pk7").write_bytes(cms)
-    attached = work / "attached.efi"
-    shutil.copyfile(unsigned, attached)
-    _docker_signer(image_id, work, ["sbattach", "--attach", "/work/signature.pk7",
-                                    "/work/attached.efi"])
-    _docker_signer(image_id, work, ["sbverify", "--cert", "/work/certificate.pem",
-                                    "/work/attached.efi"])
-    if not attached.is_file() or attached.stat().st_size > 80 * 1024 * 1024:
-        raise SigningError("local signer did not produce a bounded EFI entry")
-    os.replace(attached, output)
+        # OpenSSL sees only the small Authenticode content, never the builder's EFI.
+        _openssl("cms", "-sign", "-binary", "-nodetach", "-md", "sha256",
+                 "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-in", str(work / "indirect.body"),
+                 "-outform", "DER", "-out", str(work / "signed.cms"),
+                 "-signer", str(work / "certificate.pem"), "-inkey", str(key))
+        cms = bytearray((work / "signed.cms").read_bytes())
+        offset, content = _indirect_content(cms, 0x04)
+        if content != body:
+            raise SigningError("signed Authenticode content differs from the EFI digest")
+        cms[offset] = 0x30  # PKCS7 IDC is an ASN.1 SEQUENCE, not CMS's OCTET STRING.
+        (work / "signature.pk7").write_bytes(cms)
+        attached = work / "attached.efi"
+        shutil.copyfile(unsigned, attached)
+        _docker_signer(image_id, work, ["sbattach", "--attach", "/work/signature.pk7",
+                                        "/work/attached.efi"])
+        _docker_signer(image_id, work, ["sbverify", "--cert", "/work/certificate.pem",
+                                        "/work/attached.efi"])
+        attached_info = attached.lstat()
+        if not stat.S_ISREG(attached_info.st_mode) or attached_info.st_nlink != 1 or attached_info.st_size > 80 * 1024 * 1024:
+            raise SigningError("signer did not produce a bounded regular EFI")
+        candidate = attached.read_bytes()
+        _verify_attached(original, candidate, cms, optional)
+        if hashlib.sha256(unsigned.read_bytes()).digest() != hashlib.sha256(original).digest():
+            raise SigningError("unsigned EFI changed during local signing")
+        os.replace(attached, output)

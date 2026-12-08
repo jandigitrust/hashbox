@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import re
 from pathlib import Path
 import stat
 import tarfile
@@ -80,6 +81,16 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
                         if key_info and ((metadata.st_dev, metadata.st_ino) ==
                                          (key_info.st_dev, key_info.st_ino) or key_bytes in content):
                             raise SourceError(f"source contains the Secure Boot private key: {relative}")
+                        # The builder needs source text, not packaged binary or credentials.
+                        # This also excludes a DER key or a re-encoded PEM key.
+                        try:
+                            content.decode("utf-8")
+                        except UnicodeDecodeError as error:
+                            raise SourceError(f"non-text source file: {relative}") from error
+                        if (b"\0" in content or
+                                re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
+                                (b"PuTTY-" + b"User-Key-File-") in content):
+                            raise SourceError(f"source contains binary data or private-key material: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)
                         entry.mode = 0o755 if metadata.st_mode & 0o111 else 0o644

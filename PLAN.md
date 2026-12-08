@@ -97,14 +97,15 @@ the Guix store remains cached. `--fresh-builder` bypasses reuse;
 `--delete-builder` creates and removes a fresh builder. Borrower cleanup
 never deletes the original builder.
 
-`resume` is limited to saved builder build, signing and `blob-role-created`
+`resume` is limited to saved builder build, signing and image staging
 phases from an archive that supports operator-local signing. It verifies the saved archive and
 remote source before continuing. It starts an exact owned deallocated builder
 and can restart an interrupted Guix build only when no process or VHD remains,
 with a bounded attempt count. A signing retry replaces only that run's own
 scratch files. Legacy archives with builder-generated signing keys cannot be
-resumed through this path. It does not replay an uncertain Gallery
-write. `status` reads current Azure facts. `cleanup` checks exact group IDs
+resumed through this path. Image group, staging deployment and Blob role
+recovery reads back exact ownership and saved parameters without replaying an
+uncertain write. It does not replay an uncertain Gallery write. `status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.
 Owner-only run records and request bodies remain under `.local/`.
 
@@ -119,7 +120,9 @@ Owner-only run records and request bodies remain under `.local/`.
    archive on the builder, and build the raw and fixed VHD with it embedded.
 3. After the build finishes, derive the bounded unsigned EFI entry on builder,
    verify its transfer hash, extract its bounded Authenticode content using
-   a throwaway key, and sign only that content locally with the operator's key.
+   a throwaway key, verify its PE digest on the operator host, and sign
+   only that content locally with the operator's key. Verify the attached
+   signature and executable bytes against the originally downloaded entry.
    Return only the signed entry and public certificate; verify both before
    deriving the signed VHD. Record their SHA-256 values. The VHD stays on builder.
 4. Create the private image group and staging account. Give the builder only
