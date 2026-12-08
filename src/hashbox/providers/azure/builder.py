@@ -246,22 +246,27 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
     if assignment:
         storage_id = record["resources"]["storage_account_id"]
         principal = record["resources"]["builder_principal_id"]
-        roles = azure.json("role", "assignment", "list", "--scope", storage_id,
-                           "--assignee-object-id", principal,
-                           "--fill-principal-name", "false", "--fill-role-definition-name", "false")
-        _require(isinstance(roles, list), "builder Blob role readback is invalid")
-        matching = [item for item in roles if item.get("id", "").casefold() == assignment.casefold() and
-                    item.get("scope", "").casefold() == storage_id.casefold() and
-                    item.get("principalId", "").casefold() == principal.casefold() and
-                    item.get("roleDefinitionId", "").casefold().endswith(
-                        "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
-        _require(len(matching) <= 1, "builder Blob role readback is ambiguous")
+        def matching_roles() -> list[dict]:
+            roles = azure.json("role", "assignment", "list", "--scope", storage_id,
+                               "--assignee-object-id", principal,
+                               "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+            _require(isinstance(roles, list), "builder Blob role readback is invalid")
+            exact = [item for item in roles if item.get("id", "").casefold() == assignment.casefold() and
+                     item.get("scope", "").casefold() == storage_id.casefold() and
+                     item.get("principalId", "").casefold() == principal.casefold() and
+                     item.get("roleDefinitionId", "").casefold().endswith(
+                         "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
+            _require(len(exact) <= 1, "builder Blob role readback is ambiguous")
+            return exact
+
+        matching = matching_roles()
         if matching:
             _require(incoming_phase != "blob-role-delete-submitted",
                      "submitted Blob role deletion is unconfirmed; inspect status and cleanup")
             _log("Removing the temporary builder Blob role...")
             state.advance(root, record, "blob-role-delete-submitted")
             azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+            _require(not matching_roles(), "builder Blob role deletion is not yet confirmed")
         else:
             _require(incoming_phase == "blob-role-delete-submitted",
                      "builder Blob role disappeared before its deletion checkpoint")
