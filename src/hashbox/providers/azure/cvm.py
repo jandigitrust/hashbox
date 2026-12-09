@@ -277,12 +277,11 @@ def _refresh_cvm_ssh_rule(root: Path, profile: AzureProfile, azure: AzureCLI,
     current = observed_cidr()
     pending = instance.get("ssh_rule_update") or {}
     if pending.get("status") == "submitted":
-        _require(current == pending.get("to") and pending.get("to") == profile.ssh_source_cidr,
+        _require(current == pending.get("to"),
                  "submitted CVM SSH update is unconfirmed; inspect status and cleanup")
         instance["ssh_rule_update"] = {**pending, "status": "verified"}
         instance["ssh_source_cidr"] = current
         state.save(root, record)
-        return
     saved = instance.get("ssh_source_cidr") or instance.get("deployment_ssh_source_cidr")
     _require(current == saved, "CVM SSH ingress changed outside this run")
     if current == profile.ssh_source_cidr:

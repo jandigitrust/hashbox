@@ -612,13 +612,12 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
     current = observed_cidr()
     pending = record.get("builder_ssh_rule_update") or {}
     if pending.get("status") == "submitted":
-        _require(current == pending.get("to") and pending.get("to") == cidr,
+        _require(current == pending.get("to"),
                  "submitted builder SSH update is unconfirmed; inspect status and cleanup")
         record["builder_ssh_rule_update"] = {**pending, "status": "verified"}
         record["resources"]["builder_ssh_source_cidr"] = current
         state.save(root, record)
         _sync_builder_owner_ssh_cidr(root, record, current)
-        return
     saved = record["resources"].get("builder_ssh_source_cidr")
     _require(current == saved or (saved is None and current == cidr),
              "builder SSH ingress changed outside this run")

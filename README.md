@@ -20,6 +20,10 @@ Run the controller from a macOS or Linux machine with:
 - OpenSSL and Docker for signing a bounded EFI entry in an isolated container;
 - outbound HTTPS to Azure, the Azure retail-price API and the OpenTofu provider
   registry, plus SSH access to the builder and CVM public IPs on port 22.
+  A cold local signer build also needs HTTPS to Docker Hub (registry, auth and
+  layer delivery hosts) and the Ubuntu package repositories used by the pinned
+  base image. Offline runs require the completed signer build layer to be
+  cached beforehand; caching only the Ubuntu base does not avoid `apt-get update`.
 
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
