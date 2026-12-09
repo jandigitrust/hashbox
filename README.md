@@ -163,7 +163,7 @@ Edit `.local/profiles/dev.toml`:
 | --- | --- |
 | `subscription_id` | The UUID checked with `az account show --subscription`; this is the subscription the demo uses. |
 | `location` | Default Azure region if `run --region` is omitted. |
-| `build.vm_size` | An available Ubuntu builder VM size. |
+| `build.vm_size` | An available Ubuntu builder VM size; the example uses `Standard_D32ds_v5` for the [builder sizing baseline](docs/builder-sizing.md). |
 | `build.source_image_version` | `auto` resolves and records an exact Ubuntu 24.04 image version before creation; an explicit version also works. |
 | `deployment.vm_size` | A Confidential VM size available in the region. |
 | `access.ssh_public_key` | Path to the `.pub` file; the matching owner-only private key must be beside it without `.pub`. |
