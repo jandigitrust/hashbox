@@ -116,8 +116,12 @@ revocation before full Blob verification requires cleanup and a fresh run.
 Once the Blob is verified, retirement and Gallery setup can resume without
 builder access. Cleanup removes that run's builder group. A resumed CVM must
 match the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
-Unsupported saved source and certificate identities are rejected locally
-without Azure cleanup. Recovery after `signed-vhd-ready` needs the saved public
+Legacy source archives or runs lacking the saved local-signing certificate
+identity are rejected locally without contacting Azure. For a current-format
+run whose local resume admission fails, the controller verifies the Azure
+subscription and exact builder ownership before attempting to deallocate its
+VM; an unverifiable builder requires explicit `status` and cleanup. Recovery
+after `signed-vhd-ready` needs the saved public
 certificate, while any phase that can repeat signing also needs the private key.
 `status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.

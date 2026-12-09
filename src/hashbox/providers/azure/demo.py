@@ -247,39 +247,54 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                  "cvm-created", "cvm-start-submitted", "guest-secure-boot-verified"},
              "this run phase cannot be resumed without a fresh readback")
     previous_phase = record["phase"]
+    unsupported_legacy = not bool(record["resources"].get("secure_boot_certificate_sha256"))
     try:
-        profile = load_azure_profile(record["profile"], root)
-        _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
-                 profile.builder_size == record["resources"].get("builder_size") and
-                 profile.cvm_size == record["resources"].get("cvm_size"),
-                 "resume profile subscription or VM sizes differ from saved run")
-        _require(record["resources"].get("secure_boot_certificate_sha256"),
+        _require(not unsupported_legacy,
                  "saved run predates operator-local signing; start a fresh run")
-        cert_sha, cert_der = certificate_identity(
-            profile, root, require_private_key=previous_phase in SIGNING_RESUME_PHASES)
-        _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
-                 "resume Secure Boot certificate differs from saved run")
-        profile = replace(profile, location=record["location"])
         archive = state.run_path(root, run_id) / "source.tar.gz"
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         _require(digest == record["artifacts"]["source_archive_sha256"],
                  "saved source archive differs from the builder source identity")
         with tarfile.open(archive, "r:gz") as source:
-            _require("toolchain/secure-boot/Dockerfile.signer" in source.getnames(),
-                     "saved source predates operator-local signing; start a fresh run")
+            if "toolchain/secure-boot/Dockerfile.signer" not in source.getnames():
+                unsupported_legacy = True
+                raise DemoError("saved source predates operator-local signing; start a fresh run")
             try:
                 service = source.extractfile("toolchain/attestor/start-guest-service.sh")
             except KeyError:
                 service = None
-            _require(service is not None,
-                     "saved source predates the managed Attestor service; start a fresh run")
+            if service is None:
+                unsupported_legacy = True
+                raise DemoError("saved source predates the managed Attestor service; start a fresh run")
             service_sha = hashlib.sha256(service.read()).hexdigest()
         saved_service = record["artifacts"].get("attestor_service_source_sha256")
         _require(saved_service in (None, service_sha), "saved managed service digest differs")
+        profile = load_azure_profile(record["profile"], root)
+        _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
+                 profile.builder_size == record["resources"].get("builder_size") and
+                 profile.cvm_size == record["resources"].get("cvm_size"),
+                 "resume profile subscription or VM sizes differ from saved run")
+        cert_sha, cert_der = certificate_identity(
+            profile, root, require_private_key=previous_phase in SIGNING_RESUME_PHASES)
+        _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
+                 "resume Secure Boot certificate differs from saved run")
+        profile = replace(profile, location=record["location"])
         record["artifacts"]["attestor_service_source_sha256"] = service_sha
         state.save(root, record)
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume local admission: {type(error).__name__}: {error}")
+        if not unsupported_legacy:
+            try:
+                azure = AzureCLI(record["subscription_id"])
+                account = azure.json("account", "show", timeout=60)
+                _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
+                         "Azure CLI subscription differs from the run")
+                _deallocate_failed_builder(root, azure, record)
+                if record.get("builder_failure_deallocation") == "verified":
+                    _log("Builder deallocation verified after failed local resume admission.")
+            except Exception as cleanup_error:
+                state.record_error(root, record, f"resume admission builder deallocation unresolved: {cleanup_error}")
+                _log("Builder deallocation is unresolved; inspect the exact owned group with status.")
         raise
     azure = AzureCLI(record["subscription_id"])
     try:

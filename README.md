@@ -281,6 +281,11 @@ unconfirmed or incomplete resource is not blindly overwritten: inspect
 submitted start, deallocate or delete is not resent while its result remains
 unconfirmed. The builder's temporary Blob grant is removed and its VM is
 deallocated or deleted after full Blob readback, before Gallery publication.
+If local resume admission fails for a current-format run, the controller checks
+the Azure subscription and exact builder ownership before attempting to
+deallocate its VM. A legacy run without the local signer or saved certificate
+identity is rejected without Azure access. If ownership or deallocation cannot
+be confirmed, use `status` and explicit cleanup; the VM may remain billable.
 Resume can finish a confirmed retirement and Gallery setup without restarting
 the builder. It can also retire a builder whose Blob grant was revoked after
 the full Blob readback. A failed run revokes its temporary Blob grant. If that
