@@ -23,13 +23,23 @@ with 86–91% CPU busy and 0% disk wait in a five-second sample. More than
 included stretches with low CPU use. This does not isolate the kernel
 derivation's exact duration from the rest of Guix image construction.
 
-Those measurements show that a larger P30 disk and the Ddsv5 local
-temporary disk are not needed for the CPU-bound kernel compilation. The
-Guix store must persist for reuse, so it stays on the OS disk rather than
-on temporary storage. The P15 choice still needs a cold build comparison
-to check whether its lower IOPS or throughput slows substitution, image
-assembly or VHD processing. P15 provides 1,100 IOPS and 125 MB/s, versus
-5,000 IOPS and 200 MB/s for P30.
+A second cold build in the same region on 2026-12-09 used
+`Standard_D32s_v5` with a 256 GiB P15 OS disk. Attestor OCI took **100 s**,
+the Guix image **1,460 s (24 min 20 s)**, and raw-to-VHD conversion **9 s**.
+The image and VHD checks completed and the unsigned EFI artifact was
+downloaded. A short sample during compilation showed 85–89% user CPU,
+7–8% system CPU and 0% disk wait, with about 119 GiB RAM available.
+Both new builders started without a reused Guix store, but the samples
+used different source commits and Azure hosts. This is one run per shape,
+so the 88 s (5.7%) shorter Guix stage does not establish a repeatable
+speed advantage. It does show that P15 did not bottleneck this cold build.
+
+These measurements support a persistent P15 OS disk and a Dsv5 VM without
+the Ddsv5 local temporary disk for this image. The Guix store stays on
+persistent storage for reuse. P15 provides 1,100 IOPS and 125 MB/s,
+versus 5,000 IOPS and 200 MB/s for P30. The full demo did not finish
+on the controller because its user could not access the local Docker
+socket for EFI signing; the builder image and VHD validation succeeded.
 
 In the same region on 2026-12-09, Azure's Linux retail prices were
 USD 1.616/h for D32s and USD 1.952/h for D32ds. P15 LRS was
