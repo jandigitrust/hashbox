@@ -106,6 +106,9 @@ def create(project: Path, *, subscription_id: str, location: str, profile: str,
     record = {
         "schema": SCHEMA,
         "run_id": run_id,
+        # Separate Azure builder claims even if independent state roots happen
+        # to use the same run ID. This value is owner-only run state.
+        "builder_claim_token": secrets.token_hex(16),
         "profile": profile,
         "subscription_id": subscription_id,
         "location": location,

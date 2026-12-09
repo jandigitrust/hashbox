@@ -186,13 +186,19 @@ their operator before reuse. If the original local run is available, it must
 also satisfy the normal retained-builder eligibility checks.
 
 Before startup, HashBox atomically sets the VM tag `hashbox_builder_claim` to the
-new run ID using the VM's ETag and
+new run ID plus a random token saved in owner-only run state, using the VM's ETag and
 [Compute PATCH `If-Match`](https://learn.microsoft.com/en-us/rest/api/compute/virtual-machines/update?view=rest-compute-2025-04-01).
 New builders receive their owner's claim at creation. A competing controller
 cannot change the claimed VM's SSH rule, grant its temporary Blob role, stop it
 or delete its owner group. Claims do not expire automatically. Use the same
 protocol version on all controllers; stop older controllers before upgrading.
 Azure administrators remain authoritative over VM metadata.
+An unconfirmed claim or release PATCH is not replayed; resume and cleanup stop
+until Azure readback confirms the original result or the operator reconciles it.
+Older run state with a run-ID-only claim cannot be adopted while that claim is
+present; an unclaimed or released builder can receive a new token.
+The temporary Blob grant has an exact assignment ID saved before creation, so
+cleanup can revoke it even if Azure loses the create response.
 
 `hashbox resume RUN_ID` can recover a borrowed builder from `source-captured`,
 `builder-reuse-start-submitted` or `builder-created`, as well as the existing

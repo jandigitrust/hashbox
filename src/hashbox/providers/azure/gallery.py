@@ -6,6 +6,7 @@ import base64
 import hashlib
 from pathlib import Path
 import time
+import uuid
 
 from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
@@ -48,19 +49,24 @@ def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
     builder_claim.assert_held(azure, record)
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
+    assignment_name = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                     f"{record['run_id']}:{storage_id.casefold()}:{principal.casefold()}"))
+    assignment_id = (storage_id + "/providers/Microsoft.Authorization/roleAssignments/" +
+                     assignment_name)
+    # Save the exact ID before Azure writes: a lost create response must still
+    # leave cleanup able to revoke this run's grant.
+    record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-create-submitted")
     assignment = azure.json(
         "role", "assignment", "create", "--assignee-object-id", principal,
         "--assignee-principal-type", "ServicePrincipal", "--role", "Storage Blob Data Contributor",
-        "--scope", storage_id, timeout=180,
+        "--scope", storage_id, "--name", assignment_name, timeout=180,
     )
-    assignment_id = assignment.get("id") if isinstance(assignment, dict) else None
-    _require(isinstance(assignment_id, str) and assignment_id.casefold().startswith(
-             (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
+    _require(isinstance(assignment, dict) and
+             assignment.get("id", "").casefold() == assignment_id.casefold(),
              "builder Blob role assignment readback differs")
     _require(assignment.get("principalId", "").casefold() == principal.casefold(),
              "builder Blob role principal differs")
-    record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-created")
 
 

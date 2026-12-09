@@ -11,9 +11,10 @@ import tarfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from hashbox.build.remote import RemoteSSH
 from hashbox.project.config import AzureProfile
 from hashbox.operation import state
-from hashbox.providers.azure import builder, builder_claim, demo
+from hashbox.providers.azure import builder, builder_claim, demo, gallery
 from hashbox.providers.azure.cli import AzureError
 from hashbox.providers.azure.errors import DemoError
 
@@ -222,11 +223,11 @@ class BuilderReuseTests(unittest.TestCase):
             stack.enter_context(patch.object(demo, "_deploy_cvm", side_effect=lambda root, p, a, r:
                                             r["resources"].update(cvm_public_ip="192.0.2.20")))
             stack.enter_context(patch.object(demo, "create_archive", side_effect=self.archive))
-            stack.enter_context(patch.object(builder, "pinned_host_key"))
+            pin = stack.enter_context(patch.object(builder, "pinned_host_key"))
             ssh = stack.enter_context(patch.object(builder, "RemoteSSH", return_value=remote))
             build = stack.enter_context(patch.object(demo, "_builder_build", return_value=(
                 {"derived_vhd_sha256": "0" * 64}, "test-certificate")))
-            yield ssh, build, preflight
+            yield ssh, build, preflight, pin
 
     def test_reuse_startup_authenticates_rotated_key_before_build_and_rejects_wrong_key(self):
         for authorized in (True, False):
@@ -238,7 +239,7 @@ class BuilderReuseTests(unittest.TestCase):
                 remote.run.side_effect = DemoError("SSH key is not authorized")
             with self.subTest(authorized=authorized), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                with self.execution(azure, remote) as (ssh, build, _):
+                with self.execution(azure, remote) as (ssh, build, _, pin):
                     if authorized:
                         demo.run(root, "test", builder_group=self.group)
                         build.assert_called_once()
@@ -246,10 +247,31 @@ class BuilderReuseTests(unittest.TestCase):
                         with self.assertRaisesRegex(DemoError, "not authorized"):
                             demo.run(root, "test", builder_group=self.group)
                         build.assert_not_called()
-                    self.assertEqual(ssh.call_args.args[1], self.profile.ssh_private_key)
+                    run_id = state.run_ids(root)[0]
+                    known_hosts = state.run_path(root, run_id) / "builder.known_hosts"
+                    self.assertEqual(ssh.call_args.args,
+                                     ("192.0.2.10", self.profile.ssh_private_key, known_hosts))
+                    pin.assert_called_once_with(azure, self.group, self.name,
+                                                "192.0.2.10", known_hosts)
                     remote.run.assert_called_once_with(["true"], timeout=60)
                     self.assertIn("start", azure.actions)
                     self.assertIn("deallocate", azure.actions)
+
+    def test_builder_ssh_command_enforces_pinned_host_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key, known_hosts = root / "key", root / "builder.known_hosts"
+            key.write_text("private-key")
+            known_hosts.write_text("192.0.2.10 ssh-ed25519 test-host-key\n")
+            with patch("hashbox.build.remote.subprocess.Popen") as popen:
+                process = popen.return_value
+                process.communicate.return_value = ("", "")
+                process.poll.return_value = 0
+                process.returncode = 0
+                RemoteSSH("192.0.2.10", key, known_hosts).run(["true"])
+            command = popen.call_args.args[0]
+            self.assertIn("StrictHostKeyChecking=yes", command)
+            self.assertIn(f"UserKnownHostsFile={known_hosts}", command)
 
     def test_cross_controller_claim_loser_cannot_stop_or_reconfigure_winner(self):
         azure = StatefulAzure(self.data)
@@ -258,13 +280,103 @@ class BuilderReuseTests(unittest.TestCase):
             azure.before_patch = lambda: builder_claim.claim(Path(b), azure, second)
             with self.assertRaisesRegex(AzureError, "412"):
                 builder_claim.claim(Path(a), azure, first)
-            self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG], second["run_id"])
+            self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG],
+                             builder_claim.claim_value(second))
             builder._deallocate_failed_builder(Path(a), azure, first)
             with self.assertRaisesRegex(DemoError, "not claimed"):
                 builder._refresh_builder_ssh_rule(Path(a), azure, first, "192.0.2.2/32")
             self.assertNotIn("start", azure.actions)
             self.assertNotIn("deallocate", azure.actions)
             self.assertNotIn("ssh-rule", azure.actions)
+
+    def test_same_run_id_in_separate_state_roots_has_distinct_claims(self):
+        azure = StatefulAzure(self.data)
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            first, second = self.borrower(Path(a)), self.borrower(Path(b))
+            old_id = second["run_id"]
+            second["run_id"] = first["run_id"]
+            state.run_path(Path(b), old_id).rename(state.run_path(Path(b), second["run_id"]))
+            state.save(Path(b), second)
+            self.assertNotEqual(builder_claim.claim_value(first), builder_claim.claim_value(second))
+            builder_claim.claim(Path(a), azure, first)
+            with self.assertRaisesRegex(DemoError, "claimed by another run"):
+                builder_claim.claim(Path(b), azure, second)
+            self.assertEqual(azure.actions.count("claim-patch"), 1)
+
+    def test_legacy_unclaimed_run_gets_token_but_legacy_claim_is_not_adopted(self):
+        for status in ("unclaimed", "released"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                record = self.borrower(root)
+                record.pop("builder_claim_token")
+                record["builder_claim"] = status
+                state.save(root, record)
+                azure = StatefulAzure(self.data)
+                builder_claim.claim(root, azure, record)
+                self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG],
+                                 builder_claim.claim_value(record))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            record.pop("builder_claim_token")
+            state.save(root, record)
+            azure = StatefulAzure(self.data)
+            azure.data["vm"]["tags"][builder_claim.TAG] = record["run_id"]
+            with self.assertRaisesRegex(DemoError, "token is missing"):
+                builder_claim.claim(root, azure, record)
+            self.assertFalse(azure.actions)
+
+    def test_released_owner_can_reclaim_builder_for_cleanup(self):
+        azure = StatefulAzure(self.data)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            old_id = record["run_id"]
+            record["run_id"] = self.owner
+            record.pop("builder_owner_run_id")
+            state.run_path(root, old_id).rename(state.run_path(root, self.owner))
+            state.save(root, record)
+            builder_claim.claim(root, azure, record)
+            builder_claim.release(root, azure, record)
+            builder_claim.claim(root, azure, record)
+            self.assertEqual(record["builder_claim"], "held")
+            self.assertEqual(azure.actions.count("claim-patch"), 2)
+
+    def test_uncertain_claim_and_release_are_not_replayed(self):
+        azure = StatefulAzure(self.data)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+
+            def timeout():
+                raise AzureError("lost PATCH response before readback")
+
+            azure.before_patch = timeout
+            with self.assertRaises(AzureError):
+                builder_claim.claim(root, azure, record)
+            self.assertEqual(state.load(root, record["run_id"])["builder_claim_patch"], "submitted")
+            with self.assertRaisesRegex(DemoError, "claim PATCH is unconfirmed"):
+                builder_claim.claim(root, azure, record)
+            self.assertEqual(azure.actions.count("claim-patch"), 0)
+
+            azure.data["vm"]["tags"][builder_claim.TAG] = builder_claim.claim_value(record)
+            builder_claim.claim(root, azure, record)
+            self.assertEqual(record["builder_claim"], "held")
+            self.assertEqual(azure.actions.count("claim-patch"), 0)
+
+            azure.before_patch = timeout
+            with self.assertRaises(AzureError):
+                builder_claim.release(root, azure, record)
+            self.assertEqual(state.load(root, record["run_id"])["builder_release_patch"], "submitted")
+            with self.assertRaisesRegex(DemoError, "release PATCH is unconfirmed"):
+                builder_claim.release(root, azure, record)
+            self.assertEqual(azure.actions.count("release-patch"), 0)
+
+            azure.data["vm"]["tags"][builder_claim.TAG] = ""
+            builder_claim.release(root, azure, record)
+            self.assertEqual(record["builder_claim"], "released")
+            self.assertEqual(azure.actions.count("release-patch"), 0)
 
     def test_claim_reconciles_lost_reply_and_requires_a_real_etag(self):
         for missing_etag in (False, True):
@@ -297,7 +409,7 @@ class BuilderReuseTests(unittest.TestCase):
                 if phase == "builder-created":
                     azure.data["view"] = {"statuses": [{"code": "PowerState/running"}]}
                 state.advance(root, record, phase)
-                with self.execution(azure, remote) as (_, build, preflight):
+                with self.execution(azure, remote) as (_, build, preflight, _):
                     self.assertEqual(demo.resume(root, record["run_id"]), record["run_id"])
                     build.assert_called_once()
                     self.assertFalse(preflight.call_args.kwargs["builder_required"])
@@ -329,16 +441,40 @@ class BuilderReuseTests(unittest.TestCase):
                     self.assertLess(azure.actions.index("deallocate"), azure.actions.index("release-patch"))
                     self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG], "")
                 else:
-                    self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG], record["run_id"])
+                    self.assertEqual(azure.data["vm"]["tags"][builder_claim.TAG],
+                                     builder_claim.claim_value(record))
                 self.assertNotIn("delete-builder", azure.actions)
+
+    def test_lost_blob_grant_reply_keeps_exact_id_for_cleanup(self):
+        azure = StatefulAzure(self.data)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            builder_claim.claim(root, azure, record)
+            storage_id = (f"/subscriptions/{self.profile.subscription_id}/resourceGroups/"
+                          f"hbx-demo-{record['run_id']}-image-rg/providers/Microsoft.Storage/"
+                          f"storageAccounts/hbxd{record['run_id']}")
+            record["resources"]["storage_account_id"] = storage_id
+            state.save(root, record)
+            azure.lose_role_reply = True
+            with self.assertRaisesRegex(AzureError, "lost role assignment reply"):
+                gallery._grant_builder_blob(root, azure, record)
+            saved = state.load(root, record["run_id"])
+            assignment = saved["resources"]["blob_role_assignment_id"]
+            self.assertEqual(saved["phase"], "blob-role-create-submitted")
+            self.assertEqual(azure.data["roles"][0]["id"], assignment)
+            with patch.object(demo, "AzureCLI", return_value=azure):
+                demo.cleanup(root, record["run_id"])
+            self.assertEqual(azure.data["roles"], [])
+            self.assertIn("revoke-role", azure.actions)
+            self.assertEqual(state.load(root, record["run_id"])["builder_claim"], "released")
 
     def test_original_owner_cleanup_cannot_delete_a_remote_borrowers_builder(self):
         azure = StatefulAzure(self.data)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             record = self.borrower(root)
-            borrowed_id = record["run_id"]
-            azure.data["vm"]["tags"][builder_claim.TAG] = borrowed_id
+            azure.data["vm"]["tags"][builder_claim.TAG] = builder_claim.claim_value(record)
             record.pop("builder_owner_run_id")
             record["run_id"] = self.owner
             state.run_path(root, self.owner).mkdir()
@@ -361,11 +497,24 @@ class StatefulAzure(ReadOnlyAzure):
         self.lose_reply = False
         self.missing_etag = False
         self.fail_deallocation = False
+        self.lose_role_reply = False
 
     def group_exists(self, name):
         return name == self.data["group"]["id"].rsplit("/", 1)[1]
 
     def json(self, *arguments, **kwargs):
+        if arguments[:3] == ("role", "assignment", "create"):
+            storage_id = arguments[arguments.index("--scope") + 1]
+            principal = arguments[arguments.index("--assignee-object-id") + 1]
+            name = arguments[arguments.index("--name") + 1]
+            role = {"id": storage_id + "/providers/Microsoft.Authorization/roleAssignments/" + name,
+                    "principalId": principal}
+            self.data.setdefault("roles", []).append(role)
+            self.actions.append("grant-role")
+            if self.lose_role_reply:
+                self.lose_role_reply = False
+                raise AzureError("lost role assignment reply")
+            return copy.deepcopy(role)
         if arguments[:1] == ("rest",):
             vm = copy.deepcopy(self.data["vm"])
             vm["properties"] = {k: vm.pop(k) for k in ("hardwareProfile", "osProfile", "storageProfile")}
