@@ -107,8 +107,8 @@ def load_azure_profile(name: str, root: Path | None = None) -> AzureProfile:
                                if "certificate" in secure_boot else None)
     except (KeyError, TypeError, ValueError, OSError) as error:
         raise ConfigError(f"Azure profile is incomplete or invalid: {error}") from error
-    if (signing_key is None) != (signing_certificate is None):
-        raise ConfigError("secure_boot.private_key and secure_boot.certificate must be set together")
+    if signing_key is not None and signing_certificate is None:
+        raise ConfigError("secure_boot.certificate is required with the private key")
     if key.key_type not in {"ssh-ed25519", "ssh-rsa"} or not str(key_path).endswith(".pub"):
         raise ConfigError("Azure profile requires an Ed25519 or RSA public-key file")
     private = Path(str(key_path)[:-4])

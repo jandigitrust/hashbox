@@ -1,6 +1,8 @@
 # The EFI parser sees only a throwaway key. Pin its base and package bytes.
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG TARGETARCH
+# APT resolves local package dependencies through signed Ubuntu repository
+# metadata and verifies their package hashes before installation.
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) package_sha=ae14776b92b5ae136c1a122086eadedd2110075319df4f54632fba717c85c35f ;; \
@@ -11,6 +13,6 @@ RUN set -eu; \
     apt-get update; \
     apt-get download sbsigntool=0.9.4-3.1ubuntu7; \
     echo "$package_sha  $package" | sha256sum -c -; \
-    dpkg -i "./$package"; \
+    apt-get install -y --no-install-recommends "./$package"; \
     rm -f -- "$package"; \
     rm -rf /var/lib/apt/lists/*

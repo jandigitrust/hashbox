@@ -123,7 +123,7 @@ Legacy source archives or runs lacking the saved local-signing certificate
 identity are rejected locally without contacting Azure. For a current-format
 run whose local resume admission fails, the controller verifies the Azure
 subscription and exact resource ownership, then attempts to revoke its
-temporary Blob grant and deallocate its VM; unconfirmed cleanup requires
+temporary Blob grant and deallocate the builder VM and CVM; unconfirmed cleanup requires
 explicit `status` and cleanup. Recovery
 after `signed-vhd-ready` needs the saved public
 certificate, while any phase that can repeat signing also needs the private key.

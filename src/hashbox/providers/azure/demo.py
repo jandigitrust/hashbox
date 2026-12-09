@@ -381,17 +381,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
                 account = azure.json("account", "show", timeout=60)
                 _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
                          "Azure CLI subscription differs from the run")
-                try:
-                    _revoke_failed_blob_role(root, azure, record)
-                except Exception as cleanup_error:
-                    state.record_error(root, record, f"resume admission Blob role revocation unresolved: {cleanup_error}")
-                    _log("Builder Blob role revocation is unresolved; inspect the exact owned image group.")
-                _deallocate_failed_builder(root, azure, record)
-                if record.get("builder_failure_deallocation") == "verified":
-                    _log("Builder deallocation verified after failed local resume admission.")
+                _limit_failed_run(root, azure, record)
             except Exception as cleanup_error:
-                state.record_error(root, record, f"resume admission builder deallocation unresolved: {cleanup_error}")
-                _log("Builder deallocation is unresolved; inspect the exact owned group with status.")
+                state.record_error(root, record, f"resume admission resource cleanup unresolved: {cleanup_error}")
+                _log("Failed resume cleanup is unresolved; inspect owned groups with status.")
         raise
     azure = AzureCLI(record["subscription_id"])
     try:

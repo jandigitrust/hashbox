@@ -286,11 +286,11 @@ unconfirmed. The builder's temporary Blob grant is removed and its VM is
 deallocated or deleted after full Blob readback, before Gallery publication.
 If local resume admission fails for a current-format run, the controller checks
 the Azure subscription and exact resource ownership, attempts to revoke its
-temporary builder Blob grant, then attempts to deallocate the builder VM.
+temporary builder Blob grant, then attempts to deallocate the builder VM and CVM.
 A legacy run without the local signer or saved certificate
 identity is rejected without Azure access. If ownership, grant revocation or
 deallocation cannot be confirmed, use `status` and explicit cleanup; the grant
-or VM may remain active.
+or a VM may remain active.
 Resume can finish a confirmed retirement and Gallery setup without restarting
 the builder. It can also retire a builder whose Blob grant was revoked after
 the full Blob readback. A failed run revokes its temporary Blob grant. If that
@@ -303,7 +303,8 @@ screened again and a differing prior archive is preserved locally.
 Resume rejects unsupported saved source or certificate identity using local
 checks before contacting Azure. Once the signed VHD is ready, later recovery
 checks the public certificate against the saved digest without opening the
-private signing key.
+private signing key. The profile may omit the private key for these later
+phases while retaining the public certificate.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.
 Resume rejects source archives from before operator-local signing before
