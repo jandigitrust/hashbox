@@ -38,6 +38,18 @@ def _owner(record: dict) -> str:
     return record.get("builder_owner_run_id", record["run_id"])
 
 
+def _confirm_role_absent(readback) -> None:
+    """Require repeated exact-role absence after a submitted deletion."""
+    consecutive = 0
+    for attempt in range(12):
+        consecutive = consecutive + 1 if not readback() else 0
+        if consecutive == 3:
+            return
+        if attempt < 11:
+            time.sleep(2)
+    raise DemoError("builder Blob role deletion is not yet confirmed")
+
+
 def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
     """Read exact Azure identity and deallocated state before lending a builder."""
     group = origin["groups"]["builder"]
@@ -271,20 +283,16 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
             return exact
 
         matching = matching_roles()
-        if matching:
-            _require(incoming_phase != "blob-role-delete-submitted",
-                     "submitted Blob role deletion is unconfirmed; inspect status and cleanup")
+        if incoming_phase == "blob-role-delete-submitted":
+            _confirm_role_absent(matching_roles)
+        elif matching:
             _log("Removing the temporary builder Blob role...")
             state.advance(root, record, "blob-role-delete-submitted")
             azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
-            for check in range(3):
-                _require(not matching_roles(), "builder Blob role deletion is not yet confirmed")
-                if check < 2:
-                    time.sleep(2)
+            _confirm_role_absent(matching_roles)
         else:
-            # An empty listing after an interrupted delete may be stale.
-            # Keep the saved ID for explicit cleanup instead of treating it
-            # as proof that an earlier request completed.
+            # Without a saved deletion checkpoint, absence does not prove
+            # this run ever created or removed the grant.
             raise DemoError("builder Blob role absence is unconfirmed after interruption")
         record["resources"].pop("blob_role_assignment_id", None)
         state.advance(root, record, "blob-role-deleted")
@@ -395,16 +403,13 @@ def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
     found = exact_assignment()
     _require(len(found) <= 1, "builder Blob role is ambiguous")
     pending = (record.get("failure_blob_role_revocation") or {}).get("status") == "submitted"
-    if found:
-        _require(not pending and record["phase"] != "blob-role-delete-submitted",
-                 "submitted Blob role deletion is unconfirmed; inspect status and cleanup")
+    if pending or record["phase"] == "blob-role-delete-submitted":
+        _confirm_role_absent(exact_assignment)
+    elif found:
         record["failure_blob_role_revocation"] = {"status": "submitted", "assignment_id": assignment}
         state.save(root, record)
         azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
-        for check in range(3):
-            _require(not exact_assignment(), "builder Blob role deletion is not yet confirmed")
-            if check < 2:
-                time.sleep(2)
+        _confirm_role_absent(exact_assignment)
     else:
         raise DemoError("builder Blob role absence is unconfirmed after interruption")
     record["resources"].pop("blob_role_assignment_id", None)
@@ -440,8 +445,9 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         record["builder_failure_deallocation"] = "verified"
         state.save(root, record)
         return
-    _require((record.get("builder_restart") or {}).get("status") != "submitted",
-             "builder start is unconfirmed; inspect status and cleanup")
+    _require((record.get("builder_restart") or {}).get("status") != "submitted" or
+             "PowerState/running" in power_codes(view),
+             "builder start is unconfirmed and VM is not running; inspect status and cleanup")
     _require(record["phase"] not in {"builder-deallocate-submitted", "builder-delete-submitted"},
              "builder retirement operation is unconfirmed; inspect status and cleanup")
     _require(record.get("builder_failure_deallocation") != "submitted",

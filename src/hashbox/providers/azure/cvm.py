@@ -223,7 +223,8 @@ def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     network = ipaddress.ip_network(saved_cidr, strict=True)
     _require(network.version == 4 and network.prefixlen == 32,
              "saved CVM SSH source is not an IPv4 /32")
-    expected = _cvm_parameters(replace(profile, ssh_source_cidr=saved_cidr), record, vm)
+    deployment_profile = replace(profile, ssh_source_cidr=saved_cidr)
+    expected = _cvm_parameters(deployment_profile, record, vm)
     _require(saved == {key: {"value": value} for key, value in expected.items()},
              "saved CVM deployment parameters differ")
     response = azure.json("deployment", "group", "show", "--resource-group",
@@ -236,6 +237,7 @@ def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     if pending is not None:
         record["pending_instance_name"] = vm
     instance["deployment_ssh_source_cidr"] = saved_cidr
+    # Deployment identity uses the saved CIDR; recovery uses the current operator CIDR.
     _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
 
 
@@ -549,8 +551,9 @@ def _deallocate_failed_cvm(root: Path, azure: AzureCLI, record: dict,
         result[result_field] = "verified"
         state.save(root, record)
         return
-    _require(record["phase"] != "cvm-start-submitted",
-             "CVM start is unconfirmed; inspect status and cleanup")
+    _require(record["phase"] != "cvm-start-submitted" or
+             "PowerState/running" in power_codes(view),
+             "CVM start is unconfirmed and VM is not running; inspect status and cleanup")
     _require(result.get(result_field) != "submitted",
              "prior failed-CVM deallocation is unconfirmed; inspect status and cleanup")
     result[result_field] = "submitted"
