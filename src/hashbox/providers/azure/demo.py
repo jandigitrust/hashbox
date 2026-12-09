@@ -33,7 +33,7 @@ from .errors import DemoError, _log, _require
 from .gallery import (_gallery, _grant_builder_blob, _recover_builder_blob_role,
                       _recover_gallery, _recover_staging, _stage_blob, _staging)
 from .instances import (assert_owned_cvm_group, create_instance, delete_cvm_group,
-                        delete_instance, list_instances, list_runs)
+                        delete_instance, list_instances, list_runs, resume_reserved_instance)
 from .resources import _create_group, _group_readback
 
 
@@ -200,6 +200,9 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     record["resources"]["secure_boot_certificate_sha256"] = certificate_sha
     record["resources"]["builder_size"] = profile.builder_size
     record["resources"]["builder_ssh_public_key_sha256"] = key_sha
+    record["resources"]["builder_ssh_source_cidr"] = (
+        origin["resources"].get("builder_ssh_source_cidr", profile.ssh_source_cidr)
+        if origin is not None else profile.ssh_source_cidr)
     record["resources"]["builder_workdir"] = f"/home/hashbox-builder/project-{record['run_id']}"
     record["resources"]["builder_source_archive"] = f"/home/hashbox-builder/source-{record['run_id']}.tar.gz"
     record["resources"]["cvm_size"] = profile.cvm_size
@@ -333,7 +336,11 @@ def _resume_locked(root: Path, run_id: str) -> str:
     if record["phase"] in {"allocated", "source-captured"}:
         return _resume_initial(root, record)
     additional_submitted = re.fullmatch(r"cvm-[0-9a-f]{8}-submitted", record["phase"]) is not None
-    _require(additional_submitted or record["phase"] in {"builder-reuse-start-submitted", "builder-created",
+    reserved_pending = (record["phase"] == "complete" and
+                        any(name != record["resources"].get("cvm_name") and
+                            item.get("status") in {"reserved", "deployment-submitted", "failed"}
+                            for name, item in (record.get("instances") or {}).items()))
+    _require(reserved_pending or additional_submitted or record["phase"] in {"builder-reuse-start-submitted", "builder-created",
                                  "source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
@@ -402,6 +409,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
         account = azure.json("account", "show", timeout=60)
         _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
                  "Azure CLI did not return this run's subscription")
+        if reserved_pending:
+            return resume_reserved_instance(root, profile, azure, record)
         if previous_phase in STARTUP_RESUME_PHASES:
             profile = _account_preflight(azure, profile, builder_required=False)
             if record.get("builder_owner_run_id"):

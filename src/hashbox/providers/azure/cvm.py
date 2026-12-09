@@ -182,6 +182,7 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     if vm_name is None:
         record["resources"]["cvm_name"] = vm
     instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
+    instance["deployment_ssh_source_cidr"] = profile.ssh_source_cidr
     if vm_name is not None:
         record["pending_instance_name"] = vm
     _log("Deploying one Secure Boot Confidential VM from the exact Gallery version...")
@@ -234,6 +235,7 @@ def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
              "CVM deployment is not yet succeeded; inspect before resuming")
     if pending is not None:
         record["pending_instance_name"] = vm
+    instance["deployment_ssh_source_cidr"] = saved_cidr
     _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
 
 
@@ -243,25 +245,58 @@ def _refresh_cvm_ssh_rule(root: Path, profile: AzureProfile, azure: AzureCLI,
     group = record["groups"]["cvm"]
     name = vm + "-nsg"
     expected_id = group["id"] + "/providers/Microsoft.Network/networkSecurityGroups/" + name
-    observed = azure.json("network", "nsg", "show", "--resource-group", group["name"],
-                          "--name", name, timeout=120)
-    tags = observed.get("tags") or {}
-    _require(observed.get("id", "").casefold() == expected_id.casefold() and
-             tags.get("hashbox_demo_run") == record["run_id"] and
-             tags.get("hashbox_demo_role") == "cvm" and
-             tags.get("hashbox_demo_instance") == vm,
-             "CVM SSH NSG identity or ownership differs")
-    rules = [item for item in observed.get("securityRules", [])
-             if item.get("name") == "AllowOperatorSSH"]
-    _require(len(rules) == 1, "CVM SSH ingress rule is missing or ambiguous")
-    if rules[0].get("sourceAddressPrefix") == profile.ssh_source_cidr:
+    def observed_cidr() -> str:
+        observed = azure.json("network", "nsg", "show", "--resource-group", group["name"],
+                              "--name", name, timeout=120)
+        tags = observed.get("tags") or {}
+        _require(observed.get("id", "").casefold() == expected_id.casefold() and
+                 tags.get("hashbox_demo_run") == record["run_id"] and
+                 tags.get("hashbox_demo_role") == "cvm" and
+                 tags.get("hashbox_demo_instance") == vm,
+                 "CVM SSH NSG identity or ownership differs")
+        rules = observed.get("securityRules") or []
+        by_name = {item.get("name"): item for item in rules}
+        _require(len(rules) == 2 and set(by_name) == {"AllowOperatorSSH", "DenyInternetOutbound"},
+                 "CVM NSG has unexpected security rules")
+        ssh = by_name["AllowOperatorSSH"]
+        expected_ssh = {"priority": 100, "access": "Allow", "direction": "Inbound",
+                        "protocol": "Tcp", "sourcePortRange": "*", "destinationPortRange": "22",
+                        "destinationAddressPrefix": "*"}
+        expected_deny = {"priority": 4096, "access": "Deny", "direction": "Outbound",
+                         "protocol": "*", "sourcePortRange": "*", "destinationPortRange": "*",
+                         "sourceAddressPrefix": "*", "destinationAddressPrefix": "Internet"}
+        _require(all(ssh.get(key) == value for key, value in expected_ssh.items()) and
+                 all(by_name["DenyInternetOutbound"].get(key) == value
+                     for key, value in expected_deny.items()),
+                 "CVM NSG rule properties differ from the saved security policy")
+        return ssh.get("sourceAddressPrefix", "")
+
+    instance = record["instances"][vm]
+    current = observed_cidr()
+    pending = instance.get("ssh_rule_update") or {}
+    if pending.get("status") == "submitted":
+        _require(current == pending.get("to") and pending.get("to") == profile.ssh_source_cidr,
+                 "submitted CVM SSH update is unconfirmed; inspect status and cleanup")
+        instance["ssh_rule_update"] = {**pending, "status": "verified"}
+        instance["ssh_source_cidr"] = current
+        state.save(root, record)
         return
+    saved = instance.get("ssh_source_cidr") or instance.get("deployment_ssh_source_cidr")
+    _require(current == saved, "CVM SSH ingress changed outside this run")
+    if current == profile.ssh_source_cidr:
+        return
+    instance["ssh_rule_update"] = {"status": "submitted", "from": current,
+                                   "to": profile.ssh_source_cidr, "nsg_id": expected_id}
+    state.save(root, record)
     updated = azure.json("network", "nsg", "rule", "update", "--resource-group",
                          group["name"], "--nsg-name", name, "--name", "AllowOperatorSSH",
                          "--source-address-prefixes", profile.ssh_source_cidr, timeout=180)
     _require(updated.get("sourceAddressPrefix") == profile.ssh_source_cidr and
              updated.get("provisioningState") == "Succeeded",
              "CVM SSH ingress update was not confirmed")
+    _require(observed_cidr() == profile.ssh_source_cidr,
+             "CVM SSH ingress update readback differs")
+    instance["ssh_rule_update"]["status"] = "verified"
     record["instances"][vm]["ssh_source_cidr"] = profile.ssh_source_cidr
     state.save(root, record)
 

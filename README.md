@@ -261,6 +261,9 @@ sequentially; creating more VMs increases cost.
 `resume RUN_ID` recovers the saved deployment and guest proof for the pending
 additional VM. If the operator's IPv4 `/32` changed, it validates the saved
 request with its original CIDR and updates only that VM's owned SSH rule.
+It also continues a locally reserved additional VM before its first Azure write.
+An uncertain SSH rule update is read back and is never sent again blindly;
+unexpected ingress rules stop recovery for inspection.
 An older Gallery image without the managed Attestor service needs a fresh run
 before it can be used for new instances through this CLI.
 
