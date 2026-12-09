@@ -109,8 +109,8 @@ resource "azurerm_linux_virtual_machine" "builder" {
   os_disk {
     caching              = "ReadWrite"
     storage_account_type = "Premium_LRS"
-    # P30 (5,000 IOPS / 200 MB/s); the Guix store survives deallocation for reuse.
-    disk_size_gb = 1024
+    # P15 keeps the Guix store persistent across builder deallocation and reuse.
+    disk_size_gb = 256
   }
 
   boot_diagnostics {}
