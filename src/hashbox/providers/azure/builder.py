@@ -258,7 +258,7 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         storage_id = record["resources"]["storage_account_id"]
         principal = record["resources"]["builder_principal_id"]
         def matching_roles() -> list[dict]:
-            roles = azure.json("role", "assignment", "list", "--scope", storage_id,
+            roles = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
                                "--assignee-object-id", principal,
                                "--fill-principal-name", "false", "--fill-role-definition-name", "false")
             _require(isinstance(roles, list), "builder Blob role readback is invalid")
@@ -361,7 +361,10 @@ def _builder_retirement_readback(azure: AzureCLI, record: dict) -> None:
 def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
     """Remove only this run's exact temporary data-plane grant after failure."""
     assignment = record["resources"].get("blob_role_assignment_id")
-    if not assignment and record["phase"] != "blob-role-create-submitted":
+    if not assignment:
+        if record["phase"] == "blob-role-create-submitted":
+            record["failure_blob_role_revocation"] = {"status": "unconfirmed-create"}
+            state.save(root, record)
         return
     _group_readback(azure, record, "image")
     storage_id = record["resources"]["storage_account_id"]
@@ -377,12 +380,12 @@ def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
              "builder Blob role storage ownership differs")
 
     def exact_assignment() -> list[dict]:
-        listed = azure.json("role", "assignment", "list", "--scope", storage_id,
+        listed = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
                             "--assignee-object-id", principal,
                             "--fill-principal-name", "false", "--fill-role-definition-name", "false")
         _require(isinstance(listed, list), "builder Blob role readback is invalid")
         return [item for item in listed if
-                (assignment is None or item.get("id", "").casefold() == assignment.casefold()) and
+                item.get("id", "").casefold() == assignment.casefold() and
                 item.get("id", "").casefold().startswith(
                     (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()) and
                 item.get("scope", "").casefold() == storage_id.casefold() and
@@ -391,17 +394,6 @@ def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
                     "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
     found = exact_assignment()
     _require(len(found) <= 1, "builder Blob role is ambiguous")
-    if assignment is None:
-        if not found:
-            # A lost create reply and an empty list do not prove the grant
-            # cannot appear later. Require cleanup instead of resuming.
-            record["failure_blob_role_revocation"] = {"status": "unconfirmed-create",
-                                                      "storage_id": storage_id}
-            state.save(root, record)
-            return
-        assignment = found[0]["id"]
-        record["resources"]["blob_role_assignment_id"] = assignment
-        state.save(root, record)
     pending = (record.get("failure_blob_role_revocation") or {}).get("status") == "submitted"
     if found:
         _require(not pending and record["phase"] != "blob-role-delete-submitted",
@@ -530,6 +522,30 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
     raise DemoError("retained builder did not reach running power state")
 
 
+def _sync_builder_owner_ssh_cidr(root: Path, record: dict, cidr: str) -> None:
+    owner_id = record.get("builder_owner_run_id")
+    if not owner_id:
+        return
+    with state.locked(root, owner_id):
+        owner = state.load(root, owner_id)
+        own_group = owner["groups"]["builder"]
+        borrowed_group = record["groups"]["builder"]
+        _require(not owner.get("builder_owner_run_id") and not own_group.get("deleted") and
+                 owner["subscription_id"].casefold() == record["subscription_id"].casefold() and
+                 owner["location"] == record["location"] and
+                 own_group["id"].casefold() == borrowed_group["id"].casefold() and
+                 own_group["name"] == borrowed_group["name"] and
+                 all(owner["resources"].get(key) == record["resources"].get(key)
+                     for key in ("builder_vm_name", "builder_public_ip", "builder_principal_id")),
+                 "retained builder owner identity differs")
+        previous = (record.get("builder_ssh_rule_update") or {}).get("from")
+        _require(owner["resources"].get("builder_ssh_source_cidr") in {cidr, previous},
+                 "retained builder owner SSH CIDR differs")
+        if owner["resources"].get("builder_ssh_source_cidr") != cidr:
+            owner["resources"]["builder_ssh_source_cidr"] = cidr
+            state.save(root, owner)
+
+
 def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
     _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"] + "-nsg"
@@ -561,6 +577,7 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
         record["builder_ssh_rule_update"] = {**pending, "status": "verified"}
         record["resources"]["builder_ssh_source_cidr"] = current
         state.save(root, record)
+        _sync_builder_owner_ssh_cidr(root, record, current)
         return
     saved = record["resources"].get("builder_ssh_source_cidr")
     _require(current == saved or (saved is None and current == cidr),
@@ -569,6 +586,7 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
         record["resources"]["builder_ssh_source_cidr"] = current
         state.save(root, record)
     if current == cidr:
+        _sync_builder_owner_ssh_cidr(root, record, current)
         return
     record["builder_ssh_rule_update"] = {"status": "submitted", "from": current,
                                          "to": cidr, "nsg_id": expected_id}
@@ -583,6 +601,7 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
     record["builder_ssh_rule_update"]["status"] = "verified"
     record["resources"]["builder_ssh_source_cidr"] = cidr
     state.save(root, record)
+    _sync_builder_owner_ssh_cidr(root, record, cidr)
 
 
 def _wait_for_existing_build(remote: RemoteSSH) -> None:

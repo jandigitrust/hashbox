@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
+import uuid
 
 from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
@@ -82,15 +83,27 @@ def _recover_staging(root: Path, azure: AzureCLI, record: dict) -> None:
 def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
+    existing = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
+                          "--assignee-object-id", principal,
+                          "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+    _require(isinstance(existing, list) and not any(
+        item.get("scope", "").casefold() == storage_id.casefold() and
+        item.get("principalId", "").casefold() == principal.casefold() and
+        item.get("roleDefinitionId", "").casefold().endswith(
+            "/ba92f5b4-2d11-453d-a403-e96b0029c9fe") for item in existing),
+        "builder already has a Blob grant on this storage account")
+    assignment_name = str(uuid.uuid4())
+    assignment_id = (storage_id + "/providers/Microsoft.Authorization/roleAssignments/" +
+                     assignment_name)
+    record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-create-submitted")
     assignment = azure.json(
         "role", "assignment", "create", "--assignee-object-id", principal,
         "--assignee-principal-type", "ServicePrincipal", "--role", "Storage Blob Data Contributor",
-        "--scope", storage_id, timeout=180,
+        "--scope", storage_id, "--name", assignment_name, timeout=180,
     )
-    assignment_id = assignment.get("id") if isinstance(assignment, dict) else None
-    _require(isinstance(assignment_id, str) and assignment_id.casefold().startswith(
-             (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
+    _require(isinstance(assignment, dict) and
+             assignment.get("id", "").casefold() == assignment_id.casefold(),
              "builder Blob role assignment readback differs")
     _require(assignment.get("principalId", "").casefold() == principal.casefold() and
              assignment.get("scope", "").casefold() == storage_id.casefold() and
@@ -105,12 +118,17 @@ def _recover_builder_blob_role(root: Path, azure: AzureCLI, record: dict) -> Non
     """Accept only the one exact role assignment created for this builder."""
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
-    assignments = azure.json("role", "assignment", "list", "--scope", storage_id,
+    saved = record["resources"].get("blob_role_assignment_id")
+    _require(isinstance(saved, str) and saved.casefold().startswith(
+             (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
+             "builder Blob grant has no pre-recorded assignment identity")
+    assignments = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
                              "--assignee-object-id", principal,
                              "--fill-principal-name", "false",
                              "--fill-role-definition-name", "false")
     _require(isinstance(assignments, list), "Blob role assignment readback is invalid")
     matches = [item for item in assignments if
+               item.get("id", "").casefold() == saved.casefold() and
                item.get("scope", "").casefold() == storage_id.casefold() and
                item.get("principalId", "").casefold() == principal.casefold() and
                item.get("roleDefinitionId", "").casefold().endswith(
@@ -118,11 +136,6 @@ def _recover_builder_blob_role(root: Path, azure: AzureCLI, record: dict) -> Non
                item.get("id", "").casefold().startswith(
                    (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold())]
     _require(len(matches) == 1, "expected one exact builder Blob role; inspect before retry")
-    assignment_id = matches[0]["id"]
-    saved = record["resources"].get("blob_role_assignment_id")
-    _require(saved is None or saved.casefold() == assignment_id.casefold(),
-             "builder Blob role differs from saved assignment")
-    record["resources"]["blob_role_assignment_id"] = assignment_id
     if record["phase"] in {"blob-role-create-submitted", "blob-role-created"}:
         state.advance(root, record, "blob-role-created")
 
