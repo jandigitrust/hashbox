@@ -294,6 +294,8 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
                 _log(f"Instance {name} is already absent with its cleaned-up group.")
                 return
             record["instances"][name]["status"] = "deleted-with-group"
+            if record.get("pending_instance_name") == name:
+                record.pop("pending_instance_name")
             state.save(root, record)
             return
         _group_readback(azure, record, "cvm")
@@ -328,6 +330,8 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
         _require(isinstance(remaining, list) and not any(vm.get("name") == name for vm in remaining),
                  "VM still appears after instance deletion")
         record["instances"][name]["status"] = "deleted"
+        if record.get("pending_instance_name") == name:
+            record.pop("pending_instance_name")
         recovering_add = record["phase"] != "complete" and not record["phase"].startswith("cleanup-")
         if recovering_add and azure.group_exists(record["groups"]["image"]["name"]):
             state.advance(root, record, "complete")

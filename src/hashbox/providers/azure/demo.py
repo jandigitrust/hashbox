@@ -471,8 +471,10 @@ def _resume_locked(root: Path, run_id: str) -> str:
                                     delete_builder=record.get("builder_disposition", "delete") == "delete")
                 _create_group(root, azure, record, "cvm")
             # A created CVM group has no deployment to recover yet.
-            if previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
-                                  "guest-secure-boot-verified"} or additional_submitted:
+            if previous_phase in {"cvm-group-create-submitted", "cvm-group-created"}:
+                _deploy_cvm(root, profile, azure, record)
+            elif previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
+                                    "guest-secure-boot-verified"} or additional_submitted:
                 _resume_cvm(root, profile, azure, record)
             else:
                 _deploy_cvm(root, profile, azure, record)
