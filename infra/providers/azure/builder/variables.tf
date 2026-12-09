@@ -29,6 +29,16 @@ variable "run_id" {
   }
 }
 
+variable "builder_claim_value" {
+  type        = string
+  description = "Run ID and owner token used to claim a fresh builder at creation."
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{16}:[0-9a-f]{32}$", var.builder_claim_value))
+    error_message = "builder_claim_value must be a tokenized HashBox run claim."
+  }
+}
+
 variable "resource_group_name" {
   type        = string
   description = "Fresh run-owned builder resource-group name."

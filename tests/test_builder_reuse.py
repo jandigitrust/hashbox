@@ -78,6 +78,20 @@ class BuilderReuseTests(unittest.TestCase):
         candidate = builder._builder_from_group(azure, self.profile, self.group)
         return candidate, builder._reusable_builder(azure, candidate)
 
+    def test_fresh_builder_apply_uses_tokenized_claim_at_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = state.create(root, subscription_id=self.profile.subscription_id,
+                                  location=self.profile.location, profile=self.profile.name)
+            with patch.object(builder, "_tofu", return_value="") as tofu, \
+                    patch.object(builder, "_recover_builder_apply"), \
+                    patch.object(builder.state, "advance"):
+                builder._builder_apply(root, self.profile, record)
+            environment = tofu.call_args_list[0].args[2]
+            self.assertEqual(environment["TF_VAR_builder_claim_value"],
+                             builder_claim.claim_value(record))
+            self.assertNotEqual(environment["TF_VAR_builder_claim_value"], record["run_id"])
+
     def test_existing_group_is_admitted_without_creating_historical_run_state(self):
         candidate, reusable = self.resolve()
         self.assertTrue(reusable)

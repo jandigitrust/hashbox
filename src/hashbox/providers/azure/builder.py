@@ -161,6 +161,7 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
         "TF_VAR_subscription_id": profile.subscription_id,
         "TF_VAR_location": profile.location,
         "TF_VAR_run_id": record["run_id"],
+        "TF_VAR_builder_claim_value": builder_claim.claim_value(record),
         "TF_VAR_resource_group_name": record["groups"]["builder"]["name"],
         "TF_VAR_ssh_public_key": profile.ssh_public_key,
         "TF_VAR_ssh_source_cidr": profile.ssh_source_cidr,
