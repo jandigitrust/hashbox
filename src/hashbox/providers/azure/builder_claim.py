@@ -100,7 +100,8 @@ def _update(root: Path, azure: AzureCLI, record: dict, vm: dict, holder: str) ->
     etag = _usable_etag(vm)
     tags = dict(vm.get("tags") or {})
     tags[TAG] = holder
-    path = state.run_path(root, record["run_id"]) / "builder-claim.request.json"
+    request_id = hashlib.sha256((etag + holder).encode()).hexdigest()[:16]
+    path = state.run_path(root, record["run_id"]) / f"builder-claim-{request_id}.request.json"
     _json_file(path, {"tags": tags})
     # Compute VM PATCH supports If-Match (2025-04-01). Never retry with a new
     # ETag: another controller may have acquired the resource in the meantime.

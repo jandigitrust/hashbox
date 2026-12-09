@@ -6,6 +6,7 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import selectors
 import subprocess
@@ -134,6 +135,69 @@ class RemoteSSH:
             raise RemoteError("remote upload did not complete") from error
         if result.returncode:
             raise RemoteError(f"remote upload failed: {result.stderr[-700:]}")
+
+    def transfer(self, source: Path, destination: str, *, timeout: int = 180) -> None:
+        """Upload one named file through the pinned SSH connection."""
+        if (not re.fullmatch(rf"/home/{self.user}/[A-Za-z0-9_./-]+", destination) or
+                ".." in Path(destination).parts):
+            raise RemoteError("invalid remote transfer path")
+        target = f"{self.user}@{self.public_ip}:{destination}"
+        try:
+            result = subprocess.run(["scp", *self._options(), str(source), target],
+                                    capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RemoteError("remote file transfer did not complete") from error
+        if result.returncode:
+            raise RemoteError(f"remote file transfer failed: {result.stderr[-700:]}")
+
+    def download_bounded(self, source: str, destination: Path, *, maximum: int,
+                         timeout: int = 300) -> None:
+        """Stop reading and remove the partial file if the SSH peer exceeds the byte bound."""
+        if (not re.fullmatch(rf"/home/{self.user}/[A-Za-z0-9_./-]+", source) or
+                ".." in Path(source).parts or not 0 < maximum <= 64 * 1024 * 1024):
+            raise RemoteError("invalid bounded remote download")
+        command = ["ssh", *self._options(), f"{self.user}@{self.public_ip}",
+                   shlex.join(["cat", "--", source])]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise RemoteError("could not start bounded remote download") from error
+        created = completed = False
+        selector = selectors.DefaultSelector()
+        deadline = time.monotonic() + timeout
+        try:
+            assert process.stdout is not None
+            selector.register(process.stdout, selectors.EVENT_READ)
+            with destination.open("xb") as target:
+                created = True
+                size = 0
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RemoteError("bounded remote download timed out")
+                    for key, _ in selector.select(timeout=min(5, remaining)):
+                        chunk = os.read(key.fileobj.fileno(), min(1024 * 1024, maximum + 1 - size))
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        size += len(chunk)
+                        if size > maximum:
+                            raise RemoteError("remote EFI entry exceeded its byte bound")
+                        target.write(chunk)
+            if process.wait(timeout=max(1, deadline - time.monotonic())):
+                raise RemoteError("bounded remote download failed")
+            completed = True
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RemoteError("bounded remote download did not complete") from error
+        finally:
+            selector.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.stdout:
+                process.stdout.close()
+            if created and not completed:
+                destination.unlink(missing_ok=True)
 
 
 def pinned_host_key(azure: object, group: str, vm_name: str, public_ip: str, output: Path) -> None:

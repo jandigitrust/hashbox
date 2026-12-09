@@ -9,11 +9,16 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
+import ssl
 import subprocess
 import tarfile
+import tempfile
 import time
 
 from hashbox.build.remote import RemoteSSH, pinned_host_key
+from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .cli import AzureCLI, power_codes
@@ -84,6 +89,18 @@ def _builder_from_group(azure: AzureCLI, profile: AzureProfile, group_name: str)
         "builder_ssh_public_key_sha256": hashlib.sha256(profile.ssh_public_key.encode()).hexdigest(),
     }
     return candidate
+
+
+def _confirm_role_absent(readback) -> None:
+    """Require repeated exact-role absence after a submitted deletion."""
+    consecutive = 0
+    for attempt in range(12):
+        consecutive = consecutive + 1 if not readback() else 0
+        if consecutive == 3:
+            return
+        if attempt < 11:
+            time.sleep(2)
+    raise DemoError("builder Blob role deletion is not yet confirmed")
 
 
 def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
@@ -157,6 +174,18 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     state.save(root, record)
     _log("Creating the fresh builder resource group and VM...")
     _tofu(root, ["apply", "-auto-approve", "-input=false", "-no-color", f"-state={tfstate}"], environment, timeout=1800)
+    _recover_builder_apply(root, profile, AzureCLI(profile.subscription_id), record,
+                           environment=environment)
+
+
+def _recover_builder_apply(root: Path, profile: AzureProfile, azure: AzureCLI,
+                           record: dict, *, environment: dict[str, str] | None = None) -> None:
+    """Read completed local OpenTofu outputs and exact Azure builder identity."""
+    _require(record["phase"] == "builder-apply-submitted", "builder apply recovery phase differs")
+    tfstate = state.run_path(root, record["run_id"]) / "builder.tfstate"
+    _require(not tfstate.is_symlink() and tfstate.is_file() and tfstate.stat().st_size <= 16 * 1024 * 1024,
+             "completed local builder state is unavailable; inspect before cleanup")
+    environment = environment or os.environ.copy()
     actual_group = _tofu(root, ["output", f"-state={tfstate}", "-raw", "resource_group"], environment, timeout=30)
     _require(actual_group == record["groups"]["builder"]["name"], "OpenTofu returned another builder group")
     ip = _tofu(root, ["output", f"-state={tfstate}", "-raw", "public_ip"], environment, timeout=30)
@@ -164,7 +193,29 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     vm = _tofu(root, ["output", f"-state={tfstate}", "-raw", "vm_name"], environment, timeout=30)
     principal = _tofu(root, ["output", f"-state={tfstate}", "-raw", "builder_principal_id"], environment, timeout=30)
     _require(bool(re.fullmatch(r"[0-9a-fA-F-]{36}", principal)), "builder principal ID is invalid")
-    _group_readback(AzureCLI(profile.subscription_id), record, "builder")
+    expected_vm = "hashbox-builder-" + hashlib.sha256(record["run_id"].encode()).hexdigest()[:10]
+    _require(vm == expected_vm, "OpenTofu builder VM identity differs")
+    _group_readback(azure, record, "builder")
+    group = record["groups"]["builder"]
+    observed_vm = azure.json("vm", "show", "--resource-group", group["name"], "--name", vm, timeout=90)
+    vm_tags = observed_vm.get("tags") or {}
+    _require(observed_vm.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Compute/virtualMachines/" + vm).casefold() and
+             vm_tags.get("hashbox_demo_run") == record["run_id"] and
+             vm_tags.get("hashbox_demo_role") == "builder" and
+             (observed_vm.get("hardwareProfile") or {}).get("vmSize") == profile.builder_size and
+             (observed_vm.get("identity") or {}).get("principalId", "").casefold() == principal.casefold(),
+             "OpenTofu builder VM readback differs")
+    pip_name = vm + "-pip"
+    observed_pip = azure.json("network", "public-ip", "show", "--resource-group", group["name"],
+                              "--name", pip_name, timeout=90)
+    pip_tags = observed_pip.get("tags") or {}
+    _require(observed_pip.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Network/publicIPAddresses/" + pip_name).casefold() and
+             observed_pip.get("ipAddress") == ip and
+             pip_tags.get("hashbox_demo_run") == record["run_id"] and
+             pip_tags.get("hashbox_demo_role") == "builder",
+             "OpenTofu builder public IP readback differs")
     record["groups"]["builder"]["observed"] = True
     record["resources"].update(builder_vm_name=vm, builder_public_ip=ip, builder_principal_id=principal)
     builder_claim.claim(root, AzureCLI(profile.subscription_id), record, require_deallocated=False)
@@ -177,25 +228,30 @@ def _connect_builder(root: Path, profile: AzureProfile, azure: AzureCLI, record:
     group = record["groups"]["builder"]["name"]
     vm = record["resources"]["builder_vm_name"]
     ip = record["resources"]["builder_public_ip"]
-    directory = state.run_path(root, record["run_id"])
-    known_hosts = directory / "builder.known_hosts"
+    known_hosts = state.run_path(root, record["run_id"]) / "builder.known_hosts"
     pinned_host_key(azure, group, vm, ip, known_hosts)
     remote = RemoteSSH(ip, profile.ssh_private_key, known_hosts)
     remote.run(["true"], timeout=60)
     return remote
 
 
-def _builder_build(root: Path, record: dict, remote: RemoteSSH) -> tuple[dict, str]:
+def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict,
+                   *, resume_startup: bool = False) -> tuple[dict, str]:
+    remote = _connect_builder(root, profile, azure, record)
     directory = state.run_path(root, record["run_id"])
+    workdir = _workdir(record)
+    if resume_startup:
+        # No source-on-builder checkpoint exists yet. Preserve a partial
+        # extraction from the interrupted upload before starting it afresh.
+        backup = f"{workdir}.interrupted-{secrets.token_hex(4)}"
+        remote.run(["sh", "-c", f"if [ -e {shlex.quote(workdir)} ]; then "
+                    f"mv -- {shlex.quote(workdir)} {shlex.quote(backup)}; fi"], timeout=120)
     archive = directory / "source.tar.gz"
     _log("Uploading the bounded source archive to the builder...")
     remote.upload(archive, Path(_archive_path(record)).name, timeout=300)
     remote_sha = remote.run(["sha256sum", _archive_path(record)], timeout=60).split()[0]
     _require(remote_sha == record["artifacts"]["source_archive_sha256"], "builder source archive digest differs")
-    workdir = _workdir(record)
-    # Early resume may repeat an interrupted extraction of this exact archive.
-    # No build starts until the source-on-builder checkpoint is durable.
-    remote.run(["sh", "-c", f"mkdir -p -m 700 {workdir} && tar -xzf {_archive_path(record)} -C {workdir}"], timeout=120)
+    remote.run(["sh", "-c", f"mkdir -m 700 {workdir} && tar -xzf {_archive_path(record)} -C {workdir}"], timeout=120)
     state.advance(root, record, "source-on-builder")
     _log("Checking authenticated Guix and Azure CLI on the builder...")
     remote.run_logged(f"install-guix-{record['run_id']}", f"sudo sh {workdir}/toolchain/builder/install-guix.sh", timeout=2700)
@@ -204,7 +260,7 @@ def _builder_build(root: Path, record: dict, remote: RemoteSSH) -> tuple[dict, s
     _log("Building the Guix raw image and fixed VHD on the builder...")
     _finish_existing_build(root, record, remote)
     state.advance(root, record, "base-vhd-built")
-    return _sign_base_vhd(root, record, remote, remote_sha)
+    return _sign_base_vhd(root, profile, record, remote, remote_sha)
 
 
 def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None:
@@ -227,15 +283,61 @@ def _capture_attestor_image(root: Path, record: dict, remote: RemoteSSH) -> None
     state.save(root, record)
 
 
-def _sign_base_vhd(root: Path, record: dict, remote: RemoteSSH,
+def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: RemoteSSH,
                    remote_sha: str) -> tuple[dict, str]:
     workdir = _workdir(record)
     base = f"{workdir}/dist/HashBox-azure-gen2-x86_64.vhd"
-    _log("Signing the default EFI entry with a disposable builder tmpfs key...")
+    _log("Transferring the unsigned EFI entry for local signing; the VHD stays on the builder...")
     signed_output = f"{workdir}/dist/secure-boot"
+    signing_dir = f"{workdir}/dist/signing-{record['run_id']}"
+    unsigned_remote = signing_dir + "/unsigned.efi"
+    signed_remote = signing_dir + "/signed.efi"
+    certificate_remote = signing_dir + "/certificate.pem"
+    cert_sha, local_der = certificate_identity(profile, root)
+    _require(record["resources"].get("secure_boot_certificate_sha256") == cert_sha,
+             "Secure Boot certificate differs from the saved run")
+    state.advance(root, record, "unsigned-entry-prepare-submitted")
+    # A retry replaces only this run's scratch and uncommitted derived output.
+    remote.run(["rm", "-rf", "--", signing_dir, signed_output], timeout=120)
+    remote.run(["mkdir", "-m", "700", signing_dir], timeout=60)
+    extract = (f"cd {workdir} && ./backends/guix/guix.sh shell --pure "
+               f"-m backends/guix/manifests/secure-boot-tools.scm -- "
+               f"python3 -I -B toolchain/secure-boot/uki.py "
+               f"--source-artifact {base} --output {unsigned_remote}")
+    remote.run(["sh", "-c", extract], timeout=600)
+    unsigned_size = int(remote.run(["stat", "-c", "%s", unsigned_remote], timeout=60))
+    _require(0 < unsigned_size <= 64 * 1024 * 1024, "unsigned EFI entry exceeds its source bound")
+    unsigned_sha = remote.run(["sha256sum", unsigned_remote], timeout=60).split()[0]
+    saved_unsigned = record["artifacts"].get("unsigned_efi_sha256")
+    _require(saved_unsigned is None or saved_unsigned == unsigned_sha,
+             "resumed unsigned EFI differs from this run's earlier signing checkpoint")
+    directory = state.run_path(root, record["run_id"])
+    with tempfile.TemporaryDirectory(prefix="sign-", dir=directory) as temporary:
+        unsigned = Path(temporary) / "unsigned.efi"
+        signed = Path(temporary) / "signed.efi"
+        remote.download_bounded(unsigned_remote, unsigned, maximum=unsigned_size, timeout=300)
+        _require(unsigned.stat().st_size == unsigned_size and
+                 hashlib.sha256(unsigned.read_bytes()).hexdigest() == unsigned_sha,
+                 "transferred unsigned EFI entry differs from builder")
+        record["artifacts"]["unsigned_efi_sha256"] = unsigned_sha
+        state.advance(root, record, "unsigned-entry-downloaded")
+        sign(profile, root, unsigned, signed,
+             source_archive=directory / "source.tar.gz",
+             source_sha256=record["artifacts"]["source_archive_sha256"])
+        signed_sha = hashlib.sha256(signed.read_bytes()).hexdigest()
+        record["artifacts"]["signed_efi_sha256"] = signed_sha
+        state.advance(root, record, "signed-entry-upload-submitted")
+        remote.transfer(signed, signed_remote, timeout=300)
+        public_certificate = Path(temporary) / "certificate.pem"
+        public_certificate.write_text(ssl.DER_cert_to_PEM_cert(local_der), encoding="ascii")
+        remote.transfer(public_certificate, certificate_remote, timeout=60)
+    _require(remote.run(["sha256sum", signed_remote], timeout=60).split()[0] == signed_sha,
+             "builder signed EFI entry differs from the locally signed file")
+    _log("Embedding the locally signed EFI entry in the builder VHD...")
     sign_command = (
         f"cd {workdir} && "
-        f"./toolchain/secure-boot/run-demo.sh {base} {remote_sha} {signed_output}"
+        f"./toolchain/secure-boot/run-demo.sh {base} {remote_sha} {signed_output} "
+        f"{signed_remote} {certificate_remote}"
     )
     remote.run_logged(f"secure-boot-{record['run_id']}", sign_command, timeout=3600)
     metadata_text = remote.run(["cat", f"{signed_output}/metadata.json"], timeout=60)
@@ -255,34 +357,69 @@ def _sign_base_vhd(root: Path, record: dict, remote: RemoteSSH,
     certificate = base64.b64decode(cert_b64, validate=True)
     _require(hashlib.sha256(certificate).hexdigest() == metadata.get("uefi_db_certificate_sha256"),
              "public UEFI DB certificate differs from signed VHD metadata")
-    remaining = remote.run(["sh", "-c", "find /dev/shm -maxdepth 1 -name 'hashbox-demo-sign.*' -print"], timeout=60)
-    _require(not remaining, "disposable signing-key workspace remains on the builder")
+    _require(certificate == local_der and metadata.get("signed_efi_entry_sha256") == signed_sha,
+             "builder VHD differs from the locally signed EFI entry or public certificate")
     record["artifacts"].update(metadata)
     state.advance(root, record, "signed-vhd-ready")
     return metadata, cert_b64
 
 
 def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder: bool) -> None:
-    builder_claim.assert_held(azure, record)
-    _log("Removing the temporary builder Blob role...")
+    """Retire the exact builder after Blob readback, including lost replies."""
+    incoming_phase = record["phase"]
+    if (incoming_phase != "builder-delete-submitted" and
+            record.get("builder_claim") not in {"releasing", "released"}):
+        builder_claim.assert_held(azure, record)
     assignment = record["resources"].get("blob_role_assignment_id")
     if assignment:
-        state.advance(root, record, "blob-role-delete-submitted")
-        azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+        storage_id = record["resources"]["storage_account_id"]
+        principal = record["resources"]["builder_principal_id"]
+        def matching_roles() -> list[dict]:
+            roles = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
+                               "--assignee-object-id", principal,
+                               "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+            _require(isinstance(roles, list), "builder Blob role readback is invalid")
+            exact = [item for item in roles if item.get("id", "").casefold() == assignment.casefold() and
+                     item.get("scope", "").casefold() == storage_id.casefold() and
+                     item.get("principalId", "").casefold() == principal.casefold() and
+                     item.get("roleDefinitionId", "").casefold().endswith(
+                         "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
+            _require(len(exact) <= 1, "builder Blob role readback is ambiguous")
+            return exact
+
+        matching = matching_roles()
+        if incoming_phase == "blob-role-delete-submitted":
+            _confirm_role_absent(matching_roles)
+        elif matching:
+            _log("Removing the temporary builder Blob role...")
+            state.advance(root, record, "blob-role-delete-submitted")
+            azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+            _confirm_role_absent(matching_roles)
+        else:
+            # Without a saved deletion checkpoint, absence does not prove
+            # this run ever created or removed the grant.
+            raise DemoError("builder Blob role absence is unconfirmed after interruption")
         record["resources"].pop("blob_role_assignment_id", None)
         state.advance(root, record, "blob-role-deleted")
     group = record["groups"]["builder"]["name"]
-    _group_readback(azure, record, "builder")
     if delete_builder:
         _require(not record.get("builder_owner_run_id"), "a borrowed builder belongs to its original run")
-        state.advance(root, record, "builder-delete-submitted")
-        azure.group_delete(group)
-        azure.group_wait_deleted(group)
-        _require(not azure.group_exists(group), "builder group still exists after deletion")
+        if azure.group_exists(group):
+            _group_readback(azure, record, "builder")
+            _require(incoming_phase != "builder-delete-submitted",
+                     "submitted builder group deletion is unconfirmed; inspect status and cleanup")
+            state.advance(root, record, "builder-delete-submitted")
+            azure.group_delete(group)
+            azure.group_wait_deleted(group)
+            _require(not azure.group_exists(group), "builder group still exists after deletion")
+        else:
+            _require(incoming_phase in {"builder-delete-submitted", "builder-retired"},
+                     "builder group disappeared before its deletion checkpoint")
         record["groups"]["builder"]["deleted"] = True
         record["builder_claim"] = "released"
         state.advance(root, record, "builder-retired")
         return
+    _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"]
     expected_id = record["groups"]["builder"]["id"] + "/providers/Microsoft.Compute/virtualMachines/" + name
     vm = azure.json("vm", "show", "--resource-group", group, "--name", name, timeout=90)
@@ -293,6 +430,8 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
              "builder identity or ownership differs before retention")
     view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", name, timeout=90)
     if "PowerState/deallocated" not in power_codes(view):
+        _require(incoming_phase != "builder-deallocate-submitted",
+                 "submitted builder deallocation is unconfirmed; inspect status and cleanup")
         state.advance(root, record, "builder-deallocate-submitted")
         azure.call("vm", "deallocate", "--resource-group", group, "--name", name,
                    "--no-wait", timeout=120)
@@ -305,9 +444,89 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         else:
             raise DemoError("retained builder did not deallocate within 10 minutes")
     record["builder_deallocation"] = "verified"
-    builder_claim.release(root, azure, record)
+    if record.get("builder_claim") == "released":
+        vm = builder_claim.read(azure, record)
+        _require(not (vm.get("tags") or {}).get(builder_claim.TAG),
+                 "released builder claim unexpectedly remains on the VM")
+    else:
+        builder_claim.release(root, azure, record)
     state.advance(root, record, "builder-retained")
     _log(f"Builder {group} retained deallocated; disk and public IP still cost money.")
+
+
+
+def _builder_retirement_readback(azure: AzureCLI, record: dict) -> None:
+    """Before CVM recovery, verify the builder no longer holds Blob access or compute."""
+    _require(not record["resources"].get("blob_role_assignment_id"),
+             "temporary builder Blob role is still recorded")
+    group = record["groups"]["builder"]
+    if record.get("builder_disposition", "delete") == "delete":
+        _require(group.get("deleted") is True and not azure.group_exists(group["name"]),
+                 "deleted builder group reappeared or deletion was not verified")
+        return
+    _group_readback(azure, record, "builder")
+    vm_name = record["resources"]["builder_vm_name"]
+    vm = azure.json("vm", "show", "--resource-group", group["name"], "--name", vm_name)
+    _require(vm.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Compute/virtualMachines/" + vm_name).casefold() and
+             (vm.get("tags") or {}).get("hashbox_demo_run") == _owner(record) and
+             (vm.get("tags") or {}).get("hashbox_demo_role") == "builder",
+             "retained builder identity differs before CVM recovery")
+    view = azure.json("vm", "get-instance-view", "--resource-group", group["name"],
+                      "--name", vm_name, timeout=90)
+    _require("PowerState/deallocated" in power_codes(view),
+             "retained builder is not deallocated before CVM recovery")
+
+
+def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Remove only this run's exact temporary data-plane grant after failure."""
+    assignment = record["resources"].get("blob_role_assignment_id")
+    if not assignment:
+        if record["phase"] == "blob-role-create-submitted":
+            record["failure_blob_role_revocation"] = {"status": "unconfirmed-create"}
+            state.save(root, record)
+        return
+    _group_readback(azure, record, "image")
+    storage_id = record["resources"]["storage_account_id"]
+    principal = record["resources"]["builder_principal_id"]
+    _require(storage_id.casefold().startswith(
+                 record["groups"]["image"]["id"].casefold() +
+                 "/providers/microsoft.storage/storageaccounts/"),
+             "builder Blob role scope differs from owned image group")
+    storage = azure.json("storage", "account", "show", "--ids", storage_id)
+    _require(storage.get("id", "").casefold() == storage_id.casefold() and
+             (storage.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
+             (storage.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "builder Blob role storage ownership differs")
+
+    def exact_assignment() -> list[dict]:
+        listed = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
+                            "--assignee-object-id", principal,
+                            "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+        _require(isinstance(listed, list), "builder Blob role readback is invalid")
+        return [item for item in listed if
+                item.get("id", "").casefold() == assignment.casefold() and
+                item.get("id", "").casefold().startswith(
+                    (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()) and
+                item.get("scope", "").casefold() == storage_id.casefold() and
+                item.get("principalId", "").casefold() == principal.casefold() and
+                item.get("roleDefinitionId", "").casefold().endswith(
+                    "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")]
+    found = exact_assignment()
+    _require(len(found) <= 1, "builder Blob role is ambiguous")
+    pending = (record.get("failure_blob_role_revocation") or {}).get("status") == "submitted"
+    if pending or record["phase"] == "blob-role-delete-submitted":
+        _confirm_role_absent(exact_assignment)
+    elif found:
+        record["failure_blob_role_revocation"] = {"status": "submitted", "assignment_id": assignment}
+        state.save(root, record)
+        azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
+        _confirm_role_absent(exact_assignment)
+    else:
+        raise DemoError("builder Blob role absence is unconfirmed after interruption")
+    record["resources"].pop("blob_role_assignment_id", None)
+    record["failure_blob_role_revocation"] = {"status": "verified", "assignment_id": assignment}
+    state.save(root, record)
 
 
 def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -330,6 +549,13 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
     if not vm:
         return
     builder_claim.assert_held(azure, record)
+    observed = azure.json("vm", "show", "--resource-group", group, "--name", vm, timeout=90)
+    _require(observed.get("id", "").casefold() ==
+             (record["groups"]["builder"]["id"] +
+              "/providers/Microsoft.Compute/virtualMachines/" + vm).casefold() and
+             (observed.get("tags") or {}).get("hashbox_demo_run") == _owner(record) and
+             (observed.get("tags") or {}).get("hashbox_demo_role") == "builder",
+             "failed builder VM identity or ownership differs")
     view = azure.json("vm", "get-instance-view", "--resource-group", group,
                       "--name", vm, timeout=90)
     if "PowerState/deallocated" in power_codes(view):
@@ -338,6 +564,13 @@ def _deallocate_failed_builder(root: Path, azure: AzureCLI, record: dict) -> Non
         if state.retained_builder_owner(record):
             builder_claim.release(root, azure, record)
         return
+    _require((record.get("builder_restart") or {}).get("status") != "submitted" or
+             "PowerState/running" in power_codes(view),
+             "builder start is unconfirmed and VM is not running; inspect status and cleanup")
+    _require(record["phase"] not in {"builder-deallocate-submitted", "builder-delete-submitted"},
+             "builder retirement operation is unconfirmed; inspect status and cleanup")
+    _require(record.get("builder_failure_deallocation") != "submitted",
+             "prior failed-builder deallocation is unconfirmed; inspect status and cleanup")
     record["builder_failure_deallocation"] = "submitted"
     state.save(root, record)
     azure.call("vm", "deallocate", "--resource-group", group, "--name", vm,
@@ -368,8 +601,10 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
     _require(vm.get("id", "").casefold() == expected_id.casefold() and
              tags.get("hashbox_demo_run") == _owner(record) and
              tags.get("hashbox_demo_role") == "builder" and
-             (vm.get("hardwareProfile") or {}).get("vmSize") == record["resources"].get("builder_size"),
-             "retained builder VM identity, tags or size differ")
+             (vm.get("hardwareProfile") or {}).get("vmSize") == record["resources"].get("builder_size") and
+             (vm.get("identity") or {}).get("principalId", "").casefold() ==
+             record["resources"].get("builder_principal_id", "").casefold(),
+             "retained builder VM identity, tags, size or principal differ")
     pip_name = name + "-pip"
     pip = azure.json("network", "public-ip", "show", "--resource-group", group["name"],
                      "--name", pip_name, timeout=90)
@@ -384,8 +619,17 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
                       "--name", name, timeout=90)
     codes = power_codes(view)
     if "PowerState/running" in codes:
+        if (record.get("builder_restart") or {}).get("status") == "submitted":
+            record["builder_restart"] = {"status": "verified", "at": state.utc_now(),
+                                         "vm_id": expected_id, "public_ip_id": pip_id}
+            state.save(root, record)
         return
     if "PowerState/deallocated" in codes:
+        if record.get("builder_failure_deallocation") == "submitted":
+            record["builder_failure_deallocation"] = "verified"
+            state.save(root, record)
+        _require((record.get("builder_restart") or {}).get("status") != "submitted",
+                 "submitted builder start is unconfirmed; inspect status and cleanup")
         record["builder_restart"] = {"status": "submitted", "at": state.utc_now()}
         state.save(root, record)
         _log("Starting the exact retained builder for bounded resume...")
@@ -406,30 +650,86 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
     raise DemoError("retained builder did not reach running power state")
 
 
+def _sync_builder_owner_ssh_cidr(root: Path, record: dict, cidr: str) -> None:
+    owner_id = record.get("builder_owner_run_id")
+    if not owner_id or not state.run_path(root, owner_id).exists():
+        return
+    with state.locked(root, owner_id):
+        owner = state.load(root, owner_id)
+        own_group = owner["groups"]["builder"]
+        borrowed_group = record["groups"]["builder"]
+        _require(not owner.get("builder_owner_run_id") and not own_group.get("deleted") and
+                 owner["subscription_id"].casefold() == record["subscription_id"].casefold() and
+                 owner["location"] == record["location"] and
+                 own_group["id"].casefold() == borrowed_group["id"].casefold() and
+                 own_group["name"] == borrowed_group["name"] and
+                 all(owner["resources"].get(key) == record["resources"].get(key)
+                     for key in ("builder_vm_name", "builder_public_ip", "builder_principal_id")),
+                 "retained builder owner identity differs")
+        previous = (record.get("builder_ssh_rule_update") or {}).get("from")
+        _require(owner["resources"].get("builder_ssh_source_cidr") in {cidr, previous},
+                 "retained builder owner SSH CIDR differs")
+        if owner["resources"].get("builder_ssh_source_cidr") != cidr:
+            owner["resources"]["builder_ssh_source_cidr"] = cidr
+            state.save(root, owner)
+
+
 def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
     builder_claim.assert_held(azure, record)
     _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"] + "-nsg"
     expected_id = (record["groups"]["builder"]["id"] +
                    "/providers/Microsoft.Network/networkSecurityGroups/" + name)
-    observed = azure.json("network", "nsg", "show", "--resource-group",
-                          record["groups"]["builder"]["name"], "--name", name)
-    tags = observed.get("tags") or {}
-    _require(observed.get("id", "").casefold() == expected_id.casefold() and
-             tags.get("hashbox_demo_run") == _owner(record) and
-             tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
-    rules = [item for item in observed.get("securityRules", []) if item.get("name") == "AllowOperatorSSH"]
-    _require(len(rules) == 1, "builder SSH rule is missing or ambiguous")
-    if rules[0].get("sourceAddressPrefix") == cidr:
+    def observed_cidr() -> str:
+        observed = azure.json("network", "nsg", "show", "--resource-group",
+                              record["groups"]["builder"]["name"], "--name", name)
+        tags = observed.get("tags") or {}
+        _require(observed.get("id", "").casefold() == expected_id.casefold() and
+                 tags.get("hashbox_demo_run") == _owner(record) and
+                 tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
+        rules = observed.get("securityRules") or []
+        _require(len(rules) == 1 and rules[0].get("name") == "AllowOperatorSSH",
+                 "builder NSG has unexpected security rules")
+        rule = rules[0]
+        expected = {"priority": 100, "direction": "Inbound", "access": "Allow",
+                    "protocol": "Tcp", "sourcePortRange": "*",
+                    "destinationPortRange": "22", "destinationAddressPrefix": "*"}
+        _require(all(rule.get(key) == value for key, value in expected.items()),
+                 "builder SSH rule properties differ")
+        return rule.get("sourceAddressPrefix", "")
+
+    current = observed_cidr()
+    pending = record.get("builder_ssh_rule_update") or {}
+    if pending.get("status") == "submitted":
+        _require(current == pending.get("to"),
+                 "submitted builder SSH update is unconfirmed; inspect status and cleanup")
+        record["builder_ssh_rule_update"] = {**pending, "status": "verified"}
+        record["resources"]["builder_ssh_source_cidr"] = current
+        state.save(root, record)
+        _sync_builder_owner_ssh_cidr(root, record, current)
+    saved = record["resources"].get("builder_ssh_source_cidr")
+    _require(current == saved or (saved is None and current == cidr),
+             "builder SSH ingress changed outside this run")
+    if saved is None:
+        record["resources"]["builder_ssh_source_cidr"] = current
+        state.save(root, record)
+    if current == cidr:
+        _sync_builder_owner_ssh_cidr(root, record, current)
         return
+    record["builder_ssh_rule_update"] = {"status": "submitted", "from": current,
+                                         "to": cidr, "nsg_id": expected_id}
+    state.save(root, record)
     _log("Updating the owned builder SSH rule for the current operator IPv4 /32...")
     updated = azure.json("network", "nsg", "rule", "update", "--resource-group",
                          record["groups"]["builder"]["name"], "--nsg-name", name,
                          "--name", "AllowOperatorSSH", "--source-address-prefixes", cidr, timeout=180)
     _require(updated.get("sourceAddressPrefix") == cidr and updated.get("provisioningState") == "Succeeded",
              "builder SSH rule update was not confirmed")
+    _require(observed_cidr() == cidr, "builder SSH rule update readback differs")
+    record["builder_ssh_rule_update"]["status"] = "verified"
     record["resources"]["builder_ssh_source_cidr"] = cidr
     state.save(root, record)
+    _sync_builder_owner_ssh_cidr(root, record, cidr)
 
 
 def _wait_for_existing_build(remote: RemoteSSH) -> None:

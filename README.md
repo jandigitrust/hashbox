@@ -17,12 +17,23 @@ Run the controller from a macOS or Linux machine with:
   checked-in lock file;
 - Git, for cloning this checkout and checking the selected Attestor source;
 - OpenSSH client tools: `ssh`, `scp`, `ssh-keygen` and `ssh-keyscan`;
+- OpenSSL and Docker for signing a bounded EFI entry in an isolated container;
 - outbound HTTPS to Azure, the Azure retail-price API and the OpenTofu provider
   registry, plus SSH access to the builder and CVM public IPs on port 22.
+  A cold local signer build also needs HTTPS to Docker Hub (registry, auth and
+  layer delivery hosts) and the Ubuntu package repositories used by the pinned
+  base image. Offline runs require the completed signer build layer to be
+  cached beforehand; caching only the Ubuntu base does not avoid `apt-get update`.
 
 Guix runs on the Ubuntu builder, so the host does not need it. The run also
 installs Azure CLI on the builder for Blob transfer; the host still needs its
-own Azure CLI session. A local OCI builder is needed only if you later build
+own Azure CLI session. Docker builds the signer (reusing its local build cache) from a pinned Ubuntu
+image and SHA-256-checked `sbsigntool` package. It parses a read-only EFI with a
+throwaway key and no network access. The host independently checks the PE
+SHA-256 digest before local OpenSSL signs the bounded Authenticode content.
+The operator's key is never mounted in Docker;
+neither the Guix image nor the Linux kernel is built locally. A local OCI
+builder is otherwise needed only if you later build
 the separate [hello service](services/oci-hello/README.md). The Azure builder builds Attestor with Docker Buildx
 on native `linux/amd64` before building Guix; it needs access to GitHub, the
 pinned base images and the Rust package registry. The optional standalone
@@ -48,7 +59,8 @@ a region reported ready can still reject a deployment.
 **This run creates billable Azure resources.** The builder is retained
 deallocated by default so the next compatible run can reuse its Guix store.
 Its disk and public IP remain billable. `--delete-builder` creates a fresh
-builder and removes it after publication; `--fresh-builder` creates a new
+builder and removes it after the staged Blob is verified, before Gallery
+publication; `--fresh-builder` creates a new
 retained builder. The image and CVM groups remain until explicit cleanup. Each
 extra instance adds a VM, disk, public IP and network resources. Disks,
 public IPs, Blob storage, Gallery replicas and transfer can add to the VM
@@ -110,6 +122,41 @@ fi
 chmod 600 "$HOME/.ssh/hashbox-demo" .local/profiles/dev.toml
 ```
 
+Create a separate Secure Boot signing identity on your local machine. Keep
+`db.key` outside the checkout. The archive filter rejects the configured key
+and common encodings, but cannot detect arbitrary split or transformed copies.
+Before each run, check that the source contains no private-key material: source
+files are uploaded to the Azure builder. Keep the same identity for later runs
+if you want them to use the same certificate.
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/hashbox/secure-boot"
+chmod 700 "$HOME/.config/hashbox/secure-boot"
+if [ -e "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+   [ -e "$HOME/.config/hashbox/secure-boot/db.pem" ] ||
+   [ -L "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+   [ -L "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+  if [ ! -f "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+     [ ! -f "$HOME/.config/hashbox/secure-boot/db.pem" ] ||
+     [ -L "$HOME/.config/hashbox/secure-boot/db.key" ] ||
+     [ -L "$HOME/.config/hashbox/secure-boot/db.pem" ]; then
+    echo 'Secure Boot key/certificate pair is incomplete; inspect it before retrying.' >&2
+    exit 1
+  fi
+else
+  openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
+    -keyout "$HOME/.config/hashbox/secure-boot/db.key" \
+    -out "$HOME/.config/hashbox/secure-boot/db.pem" \
+    -days 3650 -subj '/CN=HashBox Secure Boot'
+fi
+chmod 600 "$HOME/.config/hashbox/secure-boot/db.key"
+```
+
+The signing key must have no read grants to other users. On macOS the CLI
+also rejects extended ACL entries, which `chmod 600` may leave in place;
+inspect an existing key with `ls -le` before using it.
+
 Edit `.local/profiles/dev.toml`:
 
 | Field | What to enter |
@@ -121,6 +168,8 @@ Edit `.local/profiles/dev.toml`:
 | `deployment.vm_size` | A Confidential VM size available in the region. |
 | `access.ssh_public_key` | Path to the `.pub` file; the matching owner-only private key must be beside it without `.pub`. |
 | `access.ssh_source` | Your current public IPv4 address with `/32`, for example `203.0.113.10/32`. You can check the address with `curl -4 https://api.ipify.org`. |
+| `secure_boot.private_key` | `~/` or absolute path to your owner-only local signing key outside the checkout. |
+| `secure_boot.certificate` | Path to the matching local PEM certificate; its public DER form is enrolled in the Gallery UEFI `db`. |
 
 The sample VM sizes are illustrative; Azure availability and quota are checked
 for the selected subscription. The profile file must be owned by the operator
@@ -240,8 +289,23 @@ are saved in `.local/demo-runs/RUN_ID/run.json` before Azure effects. Builder
 and image groups receive separate generated names. `run` displays the run ID,
 names and compute prices before creating the builder. Local records and request
 bodies go under `.local/demo-runs/` and are excluded from source archives. The
-run signs the VHD, verifies the staged
-Blob byte-for-byte, publishes an exact Gallery version with one conditional
+run transfers only the bounded unsigned EFI/UKI from builder to operator,
+checks its digest and signs its bounded Authenticode content locally,
+verifies the final entry against the original, returns it with the public
+certificate, then derives
+the signed VHD on builder. The signing command uses the key file only locally;
+source files are uploaded to the builder, so the operator must ensure they do
+not contain the key in plain, encoded, split or transformed form.
+The archive accepts bounded binary assets while checking known raw and encoded
+forms of the configured key. The local Docker signer is built from an isolated
+context populated from the saved source archive, including after `resume`.
+Only a freshly encoded public certificate is uploaded, even if the local PEM
+file contains other blocks. The builder is trusted to produce the intended
+EFI/UKI in this path. Transfer
+hashes and a local signature do not independently prove its build provenance;
+an independently reproduced EFI/UKI or authenticated build attestation would
+be required to defend against a compromised builder.
+It verifies the staged Blob byte-for-byte and publishes an exact Gallery version with one conditional
 REST PUT, deploys the CVM, and finishes only after Azure configuration and the
 guest Secure Boot, UEFI db and TPM checks pass. The image build includes the
 pinned Attestor OCI artifact and IMA configuration. Shepherd starts that
@@ -257,6 +321,12 @@ zero. `instance create RUN_ID` proposes the next name, such as
 source and Gallery identities, current CVM quota and price, then creates and
 guest-verifies one CVM without rebuilding the image. Run these commands
 sequentially; creating more VMs increases cost.
+`resume RUN_ID` recovers the saved deployment and guest proof for the pending
+additional VM. If the operator's IPv4 `/32` changed, it validates the saved
+request with its original CIDR and updates only that VM's owned SSH rule.
+It also continues a locally reserved additional VM before its first Azure write.
+An uncertain SSH rule update is read back and is never sent again blindly;
+unexpected ingress rules stop recovery for inspection.
 An older Gallery image without the managed Attestor service needs a fresh run
 before it can be used for new instances through this CLI.
 
@@ -272,11 +342,43 @@ resources without this run's ownership tags.
 
 If the builder build outlives the SSH connection, use
 `.venv/bin/hashbox resume RUN_ID` after inspecting `status`. Resume is
-limited to saved builder phases. It checks ownership before starting a
-deallocated builder, verifies the saved source, and restarts an interrupted
-Guix build only when no build or VHD is present. It never repeats an uncertain
-Gallery PUT.
-Resume rejects source archives from before the managed Attestor service before
+limited to saved builder, signing, image staging, Blob, Gallery publication
+and CVM deployment phases. It checks ownership before starting a deallocated builder and verifies
+the saved source. A missing build restarts only when no VHD exists. An
+uncertain Blob upload is read back in full; an uncertain Gallery PUT is never
+repeated. Image group, staging deployment, Blob role and Gallery recovery
+check exact IDs, ownership and saved request bodies before continuing. An
+unconfirmed or incomplete resource is not blindly overwritten: inspect
+`status`, use `cleanup` for the owned groups, then start a fresh run. A
+submitted start, deallocate or delete is not resent while its result remains
+unconfirmed. The builder's temporary Blob grant is removed and its VM is
+deallocated or deleted after full Blob readback, before Gallery publication.
+If local resume admission fails for a current-format run, the controller checks
+the Azure subscription and exact resource ownership, attempts to revoke its
+temporary builder Blob grant, then attempts to deallocate the builder VM and CVM.
+A legacy run without the local signer or saved certificate
+identity is rejected without Azure access. If ownership, grant revocation or
+deallocation cannot be confirmed, use `status` and explicit cleanup; the grant
+or a VM may remain active.
+Resume can finish a confirmed retirement and Gallery setup without restarting
+the builder. It can also retire a builder whose Blob grant was revoked after
+the full Blob readback. A failed run revokes its temporary Blob grant. If that
+happens before the Blob is fully verified, clean up that run and start a new one;
+cleanup removes that run's builder group along with its other owned groups.
+If Gallery publication fails after the verified Blob, the builder stays retired;
+resume continues publication from the saved Blob identity. An interrupted
+initial source capture can be resumed before any Azure write; the source is
+screened again and a differing prior archive is preserved locally.
+Resume rejects unsupported saved source or certificate identity using local
+checks before contacting Azure. Once the signed VHD is ready, later recovery
+checks the public certificate against the saved digest without opening the
+private signing key. The profile may omit the private key for these later
+phases while retaining the public certificate; its saved identity is still
+checked if the certificate has since expired. Resume also reads back an
+interrupted builder startup before transferring the saved source again.
+An interrupted local signing step rechecks the source and builder
+identity before replacing only that run's temporary signing files.
+Resume rejects source archives from before operator-local signing before
 starting the builder or changing Azure resources. If the service marker is
 missing but its script exists in the original verified archive, resume restores
 the digest from those exact archived bytes.

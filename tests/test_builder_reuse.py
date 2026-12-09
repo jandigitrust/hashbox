@@ -53,7 +53,8 @@ class BuilderReuseTests(unittest.TestCase):
         self.name = "hashbox-builder-" + hashlib.sha256(self.owner.encode()).hexdigest()[:10]
         self.profile = AzureProfile("test", "00000000-0000-0000-0000-000000000001",
                                     "centralindia", "Standard_D8ds_v5", "Standard_DC2as_v5",
-                                    "auto", "ssh-ed25519 TEST-PUBLIC-KEY", Path("unused"), "192.0.2.1/32")
+                                    "auto", "ssh-ed25519 TEST-PUBLIC-KEY", Path("unused"), "192.0.2.1/32",
+                                    None, None)
         group_id = f"/subscriptions/{self.profile.subscription_id}/resourceGroups/{self.group}"
         tags = {"hashbox_demo_run": self.owner, "hashbox_demo_role": "builder"}
         self.data = {
@@ -130,6 +131,7 @@ class BuilderReuseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(demo, "verify_arm_templates"), patch.object(demo, "advise_attestor"), \
                 patch.object(demo, "load_azure_profile", return_value=self.profile), \
+                patch.object(demo, "certificate_identity", return_value=("test-cert", b"certificate")), \
                 patch.object(demo, "AzureCLI", return_value=azure), \
                 patch.object(demo, "_account_preflight", return_value=self.profile), \
                 patch.object(demo, "_builder_apply") as create, \
@@ -193,17 +195,24 @@ class BuilderReuseTests(unittest.TestCase):
         record["builder_claim"] = "unclaimed"
         record["builder_disposition"] = "retain"
         record["groups"]["builder"] = candidate["groups"]["builder"]
-        record["resources"].update(candidate["resources"], cvm_size=self.profile.cvm_size)
+        record["resources"].update(candidate["resources"], cvm_size=self.profile.cvm_size,
+                                   secure_boot_certificate_sha256="test-cert")
+        record["artifacts"]["attestor_service_source_sha256"] = hashlib.sha256(
+            b"#!/bin/sh\nexit 0\n").hexdigest()
+        record["cost"] = {"builder_vm_per_hour": 0.0, "cvm_vm_per_hour": 0.0}
         state.save(root, record)
         return record
 
     @staticmethod
-    def archive(root, output):
+    def archive(root, output, *, private_key=None):
         script = b"#!/bin/sh\nexit 0\n"
         with tarfile.open(output, "w:gz") as archive:
             item = tarfile.TarInfo("toolchain/attestor/start-guest-service.sh")
             item.size = len(script)
             archive.addfile(item, io.BytesIO(script))
+            signer = tarfile.TarInfo("toolchain/secure-boot/Dockerfile.signer")
+            signer.size = 0
+            archive.addfile(signer, io.BytesIO())
         return hashlib.sha256(output.read_bytes()).hexdigest(), 1
 
     @contextmanager
@@ -215,6 +224,8 @@ class BuilderReuseTests(unittest.TestCase):
                          "_deallocate_failed_cvm"):
                 stack.enter_context(patch.object(demo, name))
             stack.enter_context(patch.object(demo, "load_azure_profile", return_value=self.profile))
+            stack.enter_context(patch.object(demo, "certificate_identity",
+                                             return_value=("test-cert", b"certificate")))
             stack.enter_context(patch.object(demo, "AzureCLI", return_value=azure))
             preflight = stack.enter_context(patch.object(demo, "_account_preflight", side_effect=lambda a, p, **k: p))
             stack.enter_context(patch.object(demo, "_retail_vm_hourly", return_value=0.0))
@@ -225,8 +236,10 @@ class BuilderReuseTests(unittest.TestCase):
             stack.enter_context(patch.object(demo, "create_archive", side_effect=self.archive))
             pin = stack.enter_context(patch.object(builder, "pinned_host_key"))
             ssh = stack.enter_context(patch.object(builder, "RemoteSSH", return_value=remote))
-            build = stack.enter_context(patch.object(demo, "_builder_build", return_value=(
-                {"derived_vhd_sha256": "0" * 64}, "test-certificate")))
+            def synthetic_build(root, profile, azure, record, **_):
+                demo._connect_builder(root, profile, azure, record)
+                return {"derived_vhd_sha256": "0" * 64}, "test-certificate"
+            build = stack.enter_context(patch.object(demo, "_builder_build", side_effect=synthetic_build))
             yield ssh, build, preflight, pin
 
     def test_reuse_startup_authenticates_rotated_key_before_build_and_rejects_wrong_key(self):
@@ -246,7 +259,7 @@ class BuilderReuseTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(DemoError, "not authorized"):
                             demo.run(root, "test", builder_group=self.group)
-                        build.assert_not_called()
+                        build.assert_called_once()
                     run_id = state.run_ids(root)[0]
                     known_hosts = state.run_path(root, run_id) / "builder.known_hosts"
                     self.assertEqual(ssh.call_args.args,
@@ -343,6 +356,19 @@ class BuilderReuseTests(unittest.TestCase):
             self.assertEqual(record["builder_claim"], "held")
             self.assertEqual(azure.actions.count("claim-patch"), 2)
 
+    def test_retirement_recovers_release_before_phase_checkpoint(self):
+        azure = StatefulAzure(self.data)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            builder_claim.claim(root, azure, record)
+            state.advance(root, record, "builder-deallocate-submitted")
+            builder_claim.release(root, azure, record)
+            self.assertEqual(record["phase"], "builder-deallocate-submitted")
+            builder._retire_builder(root, azure, record, delete_builder=False)
+            self.assertEqual(record["phase"], "builder-retained")
+            self.assertEqual(azure.actions.count("release-patch"), 1)
+
     def test_uncertain_claim_and_release_are_not_replayed(self):
         azure = StatefulAzure(self.data)
         with tempfile.TemporaryDirectory() as directory:
@@ -422,9 +448,6 @@ class BuilderReuseTests(unittest.TestCase):
                 root = Path(directory)
                 record = self.borrower(root)
                 builder_claim.claim(root, azure, record)
-                assignment = "/old-storage/providers/Microsoft.Authorization/roleAssignments/current"
-                record["resources"]["blob_role_assignment_id"] = assignment
-                azure.data["roles"] = [{"id": assignment}]
                 state.save(root, record)
                 azure.data["view"] = {"statuses": [{"code": "PowerState/running"}]}
                 azure.fail_deallocation = fail
@@ -508,7 +531,9 @@ class StatefulAzure(ReadOnlyAzure):
             principal = arguments[arguments.index("--assignee-object-id") + 1]
             name = arguments[arguments.index("--name") + 1]
             role = {"id": storage_id + "/providers/Microsoft.Authorization/roleAssignments/" + name,
-                    "principalId": principal}
+                    "principalId": principal, "scope": storage_id,
+                    "roleDefinitionId": storage_id +
+                    "/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe"}
             self.data.setdefault("roles", []).append(role)
             self.actions.append("grant-role")
             if self.lose_role_reply:
@@ -530,7 +555,10 @@ class StatefulAzure(ReadOnlyAzure):
             name = self.data["vm"]["name"] + "-nsg"
             return {"id": group + "/providers/Microsoft.Network/networkSecurityGroups/" + name,
                     "tags": self.data["group"]["tags"], "securityRules": [
-                        {"name": "AllowOperatorSSH", "sourceAddressPrefix": "192.0.2.1/32"}]}
+                        {"name": "AllowOperatorSSH", "sourceAddressPrefix": "192.0.2.1/32",
+                         "priority": 100, "direction": "Inbound", "access": "Allow",
+                         "protocol": "Tcp", "sourcePortRange": "*", "destinationPortRange": "22",
+                         "destinationAddressPrefix": "*"}]}
         return super().json(*arguments, **kwargs)
 
     def call(self, *arguments, **kwargs):

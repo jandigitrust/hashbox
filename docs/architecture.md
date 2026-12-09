@@ -2,7 +2,7 @@
 
 The checkout launcher `bin/hashbox` and virtual-environment launcher
 `.venv/bin/hashbox` enter the Python CLI in `src/hashbox/cli/`. The supported
-commands are read-only `regions` and `list`, `run`, bounded builder `resume`,
+commands are read-only `regions` and `list`, `run`, bounded build, Azure publication and CVM `resume`,
 read-only `status` and `instance list`, `instance create/delete`, `group delete`
 and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
 source artifact; `attestor status` refreshes one guest's collector readback.
@@ -33,20 +33,29 @@ for prerequisites.
 | --- | --- |
 | `admission.py` | Account, provider, region, quota and retail price reads. |
 | `resources.py` | Exact group ownership and bounded ARM deployments for staging, Gallery parent, definition and CVM. |
-| `builder.py` | OpenTofu builder, pinned SSH Guix build, Secure Boot signing, bounded retained-builder restart and retirement. |
+| `builder.py` | OpenTofu builder, pinned SSH Guix build, bounded EFI transfer, VHD derivation, retained-builder restart and retirement. |
 | `gallery.py` | Private Page Blob upload/readback and one conditional REST Gallery version publication. |
 | `cvm.py` | Exact-version CVM deployment, Azure-serial-pinned guest SSH, UEFI db, TPM and managed Attestor OCI proof, failure deallocation. |
 | `measurements.py` | Bounded fresh report collection and private export with a restricted deployment receipt. |
 | `instances.py` | Run-owned CVM inventory, extra-instance admission, exact resource deletion and CVM group deletion. |
 | `cli.py` | Bounded Azure CLI calls and instance power-code parsing. |
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |
+| `src/hashbox/build/signing.py` | Operator-local Secure Boot key validation and EFI signing. |
 | `src/hashbox/source/attestor.py` | Exact Attestor source pin, upstream advisory, verified source fetch and OCI archive identity. |
 
-The builder receives a bounded, history-free source archive. It builds a
-Guix Azure Gen2 VHD, then signs the default EFI entry using a disposable
-tmpfs key. Only the public certificate leaves signing. The builder identity
-uploads the signed VHD as a private Page Blob and downloads it for a full
-SHA-256 readback.
+The builder receives a bounded, history-free source archive and builds a Guix
+Azure Gen2 VHD. The archive filter catches the configured key and common
+encodings, but cannot prove that arbitrary source text lacks a split or
+transformed copy; the operator must check source before upload. The bounded
+unsigned EFI/UKI travels to the operator machine.
+Docker parses a read-only copy with a throwaway key. The host checks the
+Authenticode digest and final PE bytes against the original; local OpenSSL
+signs only the bounded digest content with an owner-only private key. Only
+the signed entry and a freshly encoded public certificate return to the builder;
+the large VHD stays there. Transfer hashes prove byte identity, while the
+operator trusts the builder to produce the intended EFI/UKI. The builder
+derives the signed VHD, uploads it as a private Page Blob and downloads it for
+a full SHA-256 readback.
 
 The Gallery and image definition use ARM templates. Version publication saves
 the Compute REST body and its SHA-256, records
@@ -56,8 +65,11 @@ in final GET are inconclusive; an explicitly different certificate fails.
 The guest proof is required before completion. An earlier revision of this
 publication path completed a live run with guest UEFI db verification.
 
-The temporary Blob role is removed after publication. The builder is retained
-deallocated by default with its Guix store, disk and public IP. A later run
+The temporary Blob role is removed after full Blob verification and before
+Gallery publication. A Gallery failure leaves the builder retired; recovery
+uses the verified Blob without starting it again. The builder is retained
+deallocated by default with its
+Guix store, disk and public IP. A later run
 may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the
 original owner. A local pool lock serializes local runs. Conditional VM-tag

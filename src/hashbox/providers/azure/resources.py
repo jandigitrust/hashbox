@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import tempfile
 
 from hashbox.operation import state
 from .cli import AzureCLI
@@ -11,8 +13,17 @@ from .errors import _require
 
 
 def _json_file(path: Path, value: dict) -> None:
-    path.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    path.chmod(0o600)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        # Linking in the same directory makes only a complete request visible
+        # at the final path and still refuses to replace an existing request.
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
 
 
 def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:
@@ -28,19 +39,45 @@ def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:
 
 
 def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str,
-                template: str, parameters: dict, *, timeout: int = 1800) -> dict:
+                template: str, parameters: dict, *, pre_phases: set[str],
+                timeout: int = 1800) -> dict:
     directory = state.run_path(root, record["run_id"])
     params_path = directory / f"{label}.parameters.json"
-    _json_file(params_path, {
+    request = {
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
         "contentVersion": "1.0.0.0",
         "parameters": {key: {"value": value} for key, value in parameters.items()},
-    })
-    state.advance(root, record, f"{label}-submitted")
+    }
+    group = record["groups"][role]["name"]
+    name = f"hbx-{label}-{record['run_id']}"
+    submitted = f"{label}-submitted"
+    if params_path.exists() or params_path.is_symlink():
+        expected = (json.dumps(request, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        _require(params_path.is_file() and not params_path.is_symlink() and
+                 params_path.read_bytes() == expected,
+                 f"saved {label} ARM request differs from this run")
+        if record["phase"] == submitted:
+            # The checkpoint precedes the Azure call, so its presence means
+            # the write may have happened. Reconcile it without a second send.
+            response = azure.json("deployment", "group", "show", "--resource-group", group,
+                                  "--name", name, timeout=120)
+            properties = response.get("properties") if isinstance(response, dict) else None
+            _require(isinstance(properties, dict) and
+                     properties.get("parameters") == request["parameters"] and
+                     properties.get("provisioningState") == "Succeeded",
+                     f"saved {label} ARM deployment has not succeeded with these parameters")
+            return response
+    _require(record["phase"] in pre_phases,
+             f"{label} ARM deployment is not in its pre-submission phase")
+    if not params_path.exists():
+        _json_file(params_path, request)
+    # A saved file with a pre-submission phase cannot have reached Azure: the
+    # durable submitted checkpoint is written before the first create call.
+    state.advance(root, record, submitted)
     response = azure.json(
         "deployment", "group", "create",
-        "--resource-group", record["groups"][role]["name"],
-        "--name", f"hbx-{label}-{record['run_id']}",
+        "--resource-group", group,
+        "--name", name,
         "--template-file", str(root / template),
         "--parameters", f"@{params_path}",
         timeout=timeout,

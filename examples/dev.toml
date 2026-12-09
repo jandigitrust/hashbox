@@ -14,3 +14,7 @@ vm_size = "Standard_DC2as_v5"
 [access]
 ssh_public_key = "~/.ssh/hashbox-demo.pub"
 ssh_source = "REPLACE_WITH_YOUR_PUBLIC_IPV4/32"
+
+[secure_boot]
+private_key = "~/.config/hashbox/secure-boot/db.key"
+certificate = "~/.config/hashbox/secure-boot/db.pem"
