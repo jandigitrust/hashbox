@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import selectors
 import shlex
+import selectors
 import subprocess
 import time
 
@@ -68,6 +69,58 @@ class RemoteSSH:
         log = f"/home/{self.user}/{step}.log"
         script = f"{command} > {log} 2>&1; code=$?; tail -n 30 {log}; exit $code"
         self.run(["sh", "-c", script], timeout=timeout, heartbeat=step)
+
+    def run_bounded(self, arguments: list[str], *, max_output_bytes: int, timeout: int) -> str:
+        """Read bounded UTF-8 output without exposing remote bodies on failure.
+
+        Stdout and stderr are consumed together so a full stderr pipe cannot
+        block collection. The deadline covers reads and process termination.
+        """
+        if max_output_bytes <= 0 or timeout <= 0:
+            raise RemoteError("invalid bounded SSH limits")
+        command = ["ssh", *self._options(), f"{self.user}@{self.public_ip}", shlex.join(arguments)]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        output = bytearray()
+        stderr_bytes = 0
+        deadline = time.monotonic() + timeout
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+                selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RemoteError("measurement SSH collection timed out")
+                    for key, _ in selector.select(min(remaining, 1)):
+                        data = os.read(key.fd, 65536)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                        elif key.data == "stdout":
+                            if len(output) + len(data) > max_output_bytes:
+                                raise RemoteError("measurement SSH output exceeds its limit")
+                            output.extend(data)
+                        else:
+                            stderr_bytes += len(data)
+                            if stderr_bytes > 16384:
+                                raise RemoteError("measurement SSH diagnostics exceed their limit")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RemoteError("measurement SSH collection timed out")
+            process.wait(timeout=remaining)
+            if process.returncode:
+                raise RemoteError(f"measurement SSH collection failed (exit {process.returncode})")
+            try:
+                return output.decode("utf-8")
+            except UnicodeError:
+                raise RemoteError("measurement SSH returned invalid UTF-8") from None
+        except subprocess.TimeoutExpired:
+            raise RemoteError("measurement SSH collection timed out") from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+            process.stderr.close()
 
     def upload(self, source: Path, remote_name: str, *, timeout: int = 180) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote_name):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import ipaddress
@@ -464,8 +465,13 @@ def _check_attestor(root: Path, record: dict, vm: str, guest: RemoteSSH,
     return attestor_readback
 
 
-def attestor_status(root: Path, run_id: str, vm_name: str | None = None) -> dict:
-    """Recheck the managed collector after a guest reboot and save that boot's identity."""
+@contextmanager
+def checked_attestor_guest(root: Path, run_id: str, vm_name: str | None = None):
+    """Hold the run lock while yielding its checked VM, pinned SSH and readback.
+
+    The deployment and collector checks are shared by status and measurements
+    export. Callers finish any collection before releasing this context.
+    """
     with state.locked(root, run_id):
         record = state.load(root, run_id)
         _require(record["phase"] == "complete", "Attestor status needs a completed run")
@@ -520,7 +526,14 @@ def attestor_status(root: Path, run_id: str, vm_name: str | None = None) -> dict
         _require(secure.get("secure_boot_enabled") is True and
                  secure.get("uefi_db_certificate_sha256") == expected_cert and
                  secure.get("tpm_device") == "/dev/tpm0", "fresh guest Secure Boot proof differs")
-        return _check_attestor(root, record, name, guest, secure)
+        readback = _check_attestor(root, record, name, guest, secure)
+        yield record, name, guest, readback
+
+
+def attestor_status(root: Path, run_id: str, vm_name: str | None = None) -> dict:
+    """Recheck the managed collector and save that boot's identity."""
+    with checked_attestor_guest(root, run_id, vm_name) as (_, _, _, readback):
+        return readback
 
 
 def _deallocate_failed_cvm(root: Path, azure: AzureCLI, record: dict,

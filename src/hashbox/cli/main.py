@@ -10,6 +10,7 @@ from typing import Sequence
 
 from hashbox.project.root import repository_root
 from hashbox.providers.azure import demo
+from hashbox.providers.azure import measurements
 from hashbox.source import attestor
 
 
@@ -36,6 +37,8 @@ def _parser() -> argparse.ArgumentParser:
                      help="create a fresh builder and delete it after Blob verification, before Gallery publication")
     run.add_argument("--fresh-builder", action="store_true",
                      help="create a new retained builder instead of reusing a compatible one")
+    run.add_argument("--builder-group",
+                     help="reuse this deallocated HashBox builder group, including without old local run state")
     resume = commands.add_parser("resume", help="resume an interrupted run with exact resource readback")
     resume.add_argument("run_id")
     status = commands.add_parser("status", help="read local state and fresh Azure status")
@@ -68,6 +71,12 @@ def _parser() -> argparse.ArgumentParser:
         "build", help="build a linux/amd64 OCI archive from the pinned source"
     )
     attestor_build.add_argument("--fetch-only", action="store_true", help="verify source identity without Docker")
+    measurement_command = commands.add_parser("measurements", help="export observations for reference enrollment")
+    measurement_commands = measurement_command.add_subparsers(dest="measurements_command", required=True)
+    measurement_export = measurement_commands.add_parser("export", help="collect a private, unappraised evidence bundle")
+    measurement_export.add_argument("run_id")
+    measurement_export.add_argument("--name", help="instance name; default: the first CVM")
+    measurement_export.add_argument("--output", "--out", type=Path, required=True)
     return parser
 
 
@@ -121,7 +130,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                     print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
         elif args.command == "run":
             demo.run(root, args.profile, args.region, args.group, args.name,
-                     args.delete_builder, args.fresh_builder)
+                     args.delete_builder, args.fresh_builder, args.builder_group)
         elif args.command == "resume":
             demo.resume(root, args.run_id)
         elif args.command == "status":
@@ -154,6 +163,8 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                 return 2
         elif args.command == "cleanup":
             demo.cleanup(root, args.run_id)
+        elif args.command == "measurements":
+            print(json.dumps(measurements.export(root, args.run_id, args.output, args.name), sort_keys=True))
         elif args.command == "attestor":
             if args.attestor_command == "check":
                 value = attestor.pin(root)

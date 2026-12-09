@@ -13,6 +13,7 @@ from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .builder import _workdir
+from . import builder_claim
 from .cli import AzureCLI, AzureError
 from .errors import DemoError, _log, _require
 from .resources import _deployment, _json_file
@@ -81,6 +82,7 @@ def _recover_staging(root: Path, azure: AzureCLI, record: dict) -> None:
 
 
 def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
+    builder_claim.assert_held(azure, record)
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
     existing = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
@@ -92,9 +94,12 @@ def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
         item.get("roleDefinitionId", "").casefold().endswith(
             "/ba92f5b4-2d11-453d-a403-e96b0029c9fe") for item in existing),
         "builder already has a Blob grant on this storage account")
-    assignment_name = str(uuid.uuid4())
+    assignment_name = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                     f"{record['run_id']}:{storage_id.casefold()}:{principal.casefold()}"))
     assignment_id = (storage_id + "/providers/Microsoft.Authorization/roleAssignments/" +
                      assignment_name)
+    # Save the exact ID before Azure writes: a lost create response must still
+    # leave cleanup able to revoke this run's grant.
     record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-create-submitted")
     assignment = azure.json(
