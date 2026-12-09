@@ -117,18 +117,14 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
                         if key_info and ((metadata.st_dev, metadata.st_ino) ==
                                          (key_info.st_dev, key_info.st_ino) or key_bytes in content):
                             raise SourceError(f"source contains the Secure Boot private key: {relative}")
-                        # Reject known key forms in source text. Arbitrarily split or
-                        # transformed secrets require an operator source review.
-                        try:
-                            content.decode("utf-8")
-                        except UnicodeDecodeError as error:
-                            raise SourceError(f"non-text source file: {relative}") from error
+                        # Check byte content for known key forms without rejecting
+                        # ordinary binary assets. Split or transformed secrets
+                        # still require an operator source review.
                         compact = re.sub(rb"\s+", b"", content)
-                        if (b"\0" in content or
-                                re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
+                        if (re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
                                 (b"PuTTY-" + b"User-Key-File-") in content or
                                 any(len(value) >= 256 and value in compact for value in encoded_keys)):
-                            raise SourceError(f"source contains binary data or private-key material: {relative}")
+                            raise SourceError(f"source contains private-key material: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)
                         entry.mode = 0o755 if metadata.st_mode & 0o111 else 0o644

@@ -119,8 +119,9 @@ match the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof
 Legacy source archives or runs lacking the saved local-signing certificate
 identity are rejected locally without contacting Azure. For a current-format
 run whose local resume admission fails, the controller verifies the Azure
-subscription and exact builder ownership before attempting to deallocate its
-VM; an unverifiable builder requires explicit `status` and cleanup. Recovery
+subscription and exact resource ownership, then attempts to revoke its
+temporary Blob grant and deallocate its VM; unconfirmed cleanup requires
+explicit `status` and cleanup. Recovery
 after `signed-vhd-ready` needs the saved public
 certificate, while any phase that can repeat signing also needs the private key.
 `status` reads current Azure facts. `cleanup` checks exact group IDs
