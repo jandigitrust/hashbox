@@ -65,6 +65,7 @@ def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
     values: list[bytes] = []
 
     def add_encodings(data: bytes) -> None:
+        values.append(data)
         for encode in (base64.b64encode, base64.urlsafe_b64encode):
             encoded = encode(data)
             values.extend((encoded, encoded.rstrip(b"=")))
@@ -93,16 +94,18 @@ def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
     return values
 
 
-def create(root: Path, output: Path, *, private_key: Path | None = None) -> tuple[str, int]:
+def create(root: Path, output: Path, *, private_key: Path) -> tuple[str, int]:
     """Write a no-replace .tar.gz and return its digest and source file count."""
     if output.exists() or output.is_symlink():
         raise SourceError(f"source archive already exists: {output}")
+    if private_key is None:
+        raise SourceError("Secure Boot private key is required for source archive screening")
     files = collect(root)
-    key_info = private_key.stat() if private_key else None
-    key_bytes = private_key.read_bytes() if private_key else None
-    if key_bytes is not None and not key_bytes:
+    key_info = private_key.stat()
+    key_bytes = private_key.read_bytes()
+    if not key_bytes:
         raise SourceError("Secure Boot private key is empty")
-    encoded_keys = _private_key_encodings(private_key, key_bytes) if key_bytes else []
+    encoded_keys = _private_key_encodings(private_key, key_bytes)
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with output.open("xb") as target:
@@ -123,7 +126,8 @@ def create(root: Path, output: Path, *, private_key: Path | None = None) -> tupl
                         compact = re.sub(rb"\s+", b"", content)
                         if (re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
                                 (b"PuTTY-" + b"User-Key-File-") in content or
-                                any(len(value) >= 256 and value in compact for value in encoded_keys)):
+                                any(len(value) >= 256 and (value in content or value in compact)
+                                    for value in encoded_keys)):
                             raise SourceError(f"source contains private-key material: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)

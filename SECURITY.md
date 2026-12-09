@@ -7,7 +7,7 @@ current source revision has not completed a fresh end-to-end live run.
 Keep Azure credentials, private keys, local profile state and unredacted logs
 outside the publishable source. The UEFI DB signing key stays in an owner-only
 file without extended ACL grants on the operator machine. The source archiver
-rejects the configured key in its original form and common DER text encodings;
+rejects the configured key in its original form and common raw and text DER encodings;
 it cannot prove that arbitrary source text does not encode a secret. Before a
 run, the operator must check that no source file contains a plain, encoded,
 split or transformed copy of the key. The entire source archive goes to the

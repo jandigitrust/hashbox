@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import tempfile
 
 from hashbox.operation import state
 from .cli import AzureCLI
@@ -12,9 +13,17 @@ from .errors import _require
 
 
 def _json_file(path: Path, value: dict) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-        output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        # Linking in the same directory makes only a complete request visible
+        # at the final path and still refuses to replace an existing request.
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
 
 
 def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:

@@ -14,8 +14,10 @@ import struct
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
+from hashbox.build.source_archive import SourceError, collect, sha256_file
 from hashbox.project.config import AzureProfile
 
 
@@ -260,7 +262,29 @@ def _docker_signer(image_id: str, work: Path, arguments: list[str], *,
             raise SigningError("signer container cleanup is unverified; stop Docker before retrying")
 
 
-def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> None:
+def _verify_signer_source(root: Path, archive_path: Path, expected_sha256: str) -> None:
+    """Bind the local Docker signer inputs to this run's saved source archive."""
+    try:
+        if sha256_file(archive_path) != expected_sha256:
+            raise SigningError("saved source archive differs before local signing")
+        current = {path.as_posix() for path in collect(root)
+                   if path.parts[:2] == ("toolchain", "secure-boot")}
+        with tarfile.open(archive_path, "r:gz") as archive:
+            saved = {member.name: member for member in archive.getmembers()
+                     if member.name.startswith("toolchain/secure-boot/")}
+            if ("toolchain/secure-boot/Dockerfile.signer" not in saved or
+                    current != set(saved)):
+                raise SigningError("local signer files differ from saved source")
+            for name, member in saved.items():
+                source = archive.extractfile(member) if member.isfile() else None
+                if source is None or source.read() != (root / name).read_bytes():
+                    raise SigningError("local signer files differ from saved source")
+    except (OSError, tarfile.TarError, SourceError) as error:
+        raise SigningError("saved signer source could not be verified") from error
+
+
+def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path, *,
+         source_archive: Path, source_sha256: str) -> None:
     """The EFI parser sees only a throwaway key; the real key signs bounded IDC bytes."""
     key = profile.secure_boot_key
     _, certificate_der = certificate_identity(profile, root)
@@ -268,6 +292,7 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path) -> Non
         raise SigningError("EFI signing files must use the owner-only run directory")
     original = unsigned.read_bytes()
     optional, expected_digest = _image_digest(original)
+    _verify_signer_source(root, source_archive, source_sha256)
     directory = root / "toolchain/secure-boot"
     image_id_file = output.parent / "signer-image-id"
     try:

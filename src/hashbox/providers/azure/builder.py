@@ -198,7 +198,9 @@ def _sign_base_vhd(root: Path, profile: AzureProfile, record: dict, remote: Remo
                  "transferred unsigned EFI entry differs from builder")
         record["artifacts"]["unsigned_efi_sha256"] = unsigned_sha
         state.advance(root, record, "unsigned-entry-downloaded")
-        sign(profile, root, unsigned, signed)
+        sign(profile, root, unsigned, signed,
+             source_archive=directory / "source.tar.gz",
+             source_sha256=record["artifacts"]["source_archive_sha256"])
         signed_sha = hashlib.sha256(signed.read_bytes()).hexdigest()
         record["artifacts"]["signed_efi_sha256"] = signed_sha
         state.advance(root, record, "signed-entry-upload-submitted")

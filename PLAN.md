@@ -100,7 +100,8 @@ never deletes the original builder.
 `resume` covers saved builder build, signing, image staging, Blob upload,
 builder retirement, Gallery publication and CVM deployment phases from an
 archive that supports operator-local signing. It verifies the saved archive and
-remote source before continuing. It starts an exact owned deallocated builder
+remote source before continuing, and binds the local Docker signer files to
+their saved archive bytes before signing. It starts an exact owned deallocated builder
 and can restart an interrupted Guix build only when no process or VHD remains,
 with a bounded attempt count. A signing retry replaces only that run's own
 scratch files. Legacy archives with builder-generated signing keys cannot be
