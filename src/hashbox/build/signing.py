@@ -53,7 +53,7 @@ def _reject_key_acl(key: Path) -> None:
 
 def certificate_identity(profile: AzureProfile, root: Path, *,
                          require_private_key: bool = True) -> tuple[str, bytes]:
-    """Validate the public certificate, and the matching key when signing may recur."""
+    """Validate identity; require current validity and the key only before signing."""
     key, certificate = profile.secure_boot_key, profile.secure_boot_certificate
     if certificate is None or (require_private_key and key is None):
         raise SigningError("set secure_boot.private_key and secure_boot.certificate in the profile")
@@ -81,14 +81,15 @@ def certificate_identity(profile: AzureProfile, root: Path, *,
     rsa = re.search(r"Public Key Algorithm: rsaEncryption\s+Public-Key: \((\d+) bit\)", details)
     if rsa is None or int(rsa.group(1)) < 3072:
         raise SigningError("Secure Boot certificate requires an RSA key of at least 3072 bits")
-    start = _openssl("x509", "-in", str(certificate), "-startdate", "-noout").decode("ascii").strip()
-    try:
-        not_before = datetime.strptime(start, "notBefore=%b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
-    except ValueError as error:
-        raise SigningError("Secure Boot certificate start date is invalid") from error
-    if not_before > datetime.now(timezone.utc):
-        raise SigningError("Secure Boot certificate is not yet valid")
-    _openssl("x509", "-in", str(certificate), "-checkend", "0", "-noout")
+    if require_private_key:
+        start = _openssl("x509", "-in", str(certificate), "-startdate", "-noout").decode("ascii").strip()
+        try:
+            not_before = datetime.strptime(start, "notBefore=%b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
+        except ValueError as error:
+            raise SigningError("Secure Boot certificate start date is invalid") from error
+        if not_before > datetime.now(timezone.utc):
+            raise SigningError("Secure Boot certificate is not yet valid")
+        _openssl("x509", "-in", str(certificate), "-checkend", "0", "-noout")
     der = _openssl("x509", "-in", str(certificate), "-outform", "DER")
     return hashlib.sha256(der).hexdigest(), der
 

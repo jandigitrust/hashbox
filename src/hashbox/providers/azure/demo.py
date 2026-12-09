@@ -49,7 +49,9 @@ PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-pro
 SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted",
                          "builder-ready", "resume-builder-wait", "base-vhd-built",
                          "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
-                         "signed-entry-upload-submitted"}
+                         "signed-entry-upload-submitted", "builder-reuse-start-submitted",
+                         "builder-created"}
+STARTUP_RESUME_PHASES = {"builder-reuse-start-submitted", "builder-created"}
 
 
 def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -122,6 +124,12 @@ def _run_after_source(root: Path, profile: Any, azure: AzureCLI, record: dict,
         _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
         state.advance(root, record, "builder-created")
     metadata, cert_b64 = _builder_build(root, profile, azure, record)
+    return _finish_new_build(root, profile, azure, record, metadata, cert_b64)
+
+
+def _finish_new_build(root: Path, profile: Any, azure: AzureCLI, record: dict,
+                      metadata: dict, cert_b64: str) -> str:
+    run_id = record["run_id"]
     _create_group(root, azure, record, "image")
     _staging(root, azure, record)
     _grant_builder_blob(root, azure, record)
@@ -323,7 +331,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
     record = state.load(root, run_id)
     if record["phase"] in {"allocated", "source-captured"}:
         return _resume_initial(root, record)
-    _require(record["phase"] in {"source-on-builder", "builder-install-resume-submitted",
+    _require(record["phase"] in {"builder-reuse-start-submitted", "builder-created",
+                                 "source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
                                  "unsigned-entry-downloaded", "signed-entry-upload-submitted",
@@ -391,6 +400,17 @@ def _resume_locked(root: Path, run_id: str) -> str:
         account = azure.json("account", "show", timeout=60)
         _require(account.get("id", "").casefold() == profile.subscription_id.casefold(),
                  "Azure CLI did not return this run's subscription")
+        if previous_phase in STARTUP_RESUME_PHASES:
+            profile = _account_preflight(azure, profile, builder_required=False)
+            if record.get("builder_owner_run_id"):
+                profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
+            _require(profile.builder_image_version in {"auto", record["resources"].get("builder_image_version")},
+                     "builder image version differs from saved startup")
+            profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
+            _ensure_builder_running(root, azure, record)
+            _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
+            metadata, cert_b64 = _builder_build(root, profile, azure, record, resume_startup=True)
+            return _finish_new_build(root, profile, azure, record, metadata, cert_b64)
         revocation = (record.get("failure_blob_role_revocation") or {}).get("status")
         _require(revocation not in {"submitted", "unconfirmed-create"},
                  "temporary Blob role creation/deletion is unconfirmed; inspect status and cleanup")

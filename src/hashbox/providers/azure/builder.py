@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import ssl
 import subprocess
 import tarfile
@@ -114,7 +116,8 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     state.advance(root, record, "builder-created")
 
 
-def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict) -> tuple[dict, str]:
+def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict,
+                   *, resume_startup: bool = False) -> tuple[dict, str]:
     group = record["groups"]["builder"]["name"]
     vm = record["resources"]["builder_vm_name"]
     ip = record["resources"]["builder_public_ip"]
@@ -122,12 +125,18 @@ def _builder_build(root: Path, profile: AzureProfile, azure: AzureCLI, record: d
     known_hosts = directory / "builder.known_hosts"
     pinned_host_key(azure, group, vm, ip, known_hosts)
     remote = RemoteSSH(ip, profile.ssh_private_key, known_hosts)
+    workdir = _workdir(record)
+    if resume_startup:
+        # No source-on-builder checkpoint exists yet. Preserve a partial
+        # extraction from the interrupted upload before starting it afresh.
+        backup = f"{workdir}.interrupted-{secrets.token_hex(4)}"
+        remote.run(["sh", "-c", f"if [ -e {shlex.quote(workdir)} ]; then "
+                    f"mv -- {shlex.quote(workdir)} {shlex.quote(backup)}; fi"], timeout=120)
     archive = directory / "source.tar.gz"
     _log("Uploading the bounded source archive to the builder...")
     remote.upload(archive, Path(_archive_path(record)).name, timeout=300)
     remote_sha = remote.run(["sha256sum", _archive_path(record)], timeout=60).split()[0]
     _require(remote_sha == record["artifacts"]["source_archive_sha256"], "builder source archive digest differs")
-    workdir = _workdir(record)
     remote.run(["sh", "-c", f"mkdir -m 700 {workdir} && tar -xzf {_archive_path(record)} -C {workdir}"], timeout=120)
     state.advance(root, record, "source-on-builder")
     _log("Checking authenticated Guix and Azure CLI on the builder...")
@@ -465,8 +474,10 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
     _require(vm.get("id", "").casefold() == expected_id.casefold() and
              tags.get("hashbox_demo_run") == _owner(record) and
              tags.get("hashbox_demo_role") == "builder" and
-             (vm.get("hardwareProfile") or {}).get("vmSize") == record["resources"].get("builder_size"),
-             "retained builder VM identity, tags or size differ")
+             (vm.get("hardwareProfile") or {}).get("vmSize") == record["resources"].get("builder_size") and
+             (vm.get("identity") or {}).get("principalId", "").casefold() ==
+             record["resources"].get("builder_principal_id", "").casefold(),
+             "retained builder VM identity, tags, size or principal differ")
     pip_name = name + "-pip"
     pip = azure.json("network", "public-ip", "show", "--resource-group", group["name"],
                      "--name", pip_name, timeout=90)

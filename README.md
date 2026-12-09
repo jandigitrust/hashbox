@@ -304,7 +304,9 @@ Resume rejects unsupported saved source or certificate identity using local
 checks before contacting Azure. Once the signed VHD is ready, later recovery
 checks the public certificate against the saved digest without opening the
 private signing key. The profile may omit the private key for these later
-phases while retaining the public certificate.
+phases while retaining the public certificate; its saved identity is still
+checked if the certificate has since expired. Resume also reads back an
+interrupted builder startup before transferring the saved source again.
 An interrupted local signing step rechecks the source and builder
 identity before replacing only that run's temporary signing files.
 Resume rejects source archives from before operator-local signing before

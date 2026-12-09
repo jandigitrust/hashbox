@@ -85,7 +85,7 @@ class RemoteSSH:
 
     def transfer(self, source: Path, destination: str, *, timeout: int = 180) -> None:
         """Upload one named file through the pinned SSH connection."""
-        if (not re.fullmatch(r"/home/hashbox-builder/[A-Za-z0-9_./-]+", destination) or
+        if (not re.fullmatch(rf"/home/{self.user}/[A-Za-z0-9_./-]+", destination) or
                 ".." in Path(destination).parts):
             raise RemoteError("invalid remote transfer path")
         target = f"{self.user}@{self.public_ip}:{destination}"
@@ -100,7 +100,7 @@ class RemoteSSH:
     def download_bounded(self, source: str, destination: Path, *, maximum: int,
                          timeout: int = 300) -> None:
         """Stop reading and remove the partial file if the SSH peer exceeds the byte bound."""
-        if (not re.fullmatch(r"/home/hashbox-builder/[A-Za-z0-9_./-]+", source) or
+        if (not re.fullmatch(rf"/home/{self.user}/[A-Za-z0-9_./-]+", source) or
                 ".." in Path(source).parts or not 0 < maximum <= 64 * 1024 * 1024):
             raise RemoteError("invalid bounded remote download")
         command = ["ssh", *self._options(), f"{self.user}@{self.public_ip}",
