@@ -299,6 +299,15 @@ def _prepare_signer_source(archive_path: Path, expected_sha256: str,
         raise SigningError("saved signer source could not be verified") from error
 
 
+def _discard_signer_image(tag: str) -> None:
+    try:
+        result = subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SigningError("local signer image cleanup could not complete") from error
+    if result.returncode:
+        raise SigningError("local signer image cleanup is unverified")
+
+
 def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path, *,
          source_archive: Path, source_sha256: str) -> None:
     """The EFI parser sees only a throwaway key; the real key signs bounded IDC bytes."""
@@ -309,23 +318,40 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path, *,
     original = unsigned.read_bytes()
     optional, expected_digest = _image_digest(original)
     image_id_file = output.parent / "signer-image-id"
+    image_tag = "hashbox-local-sign:" + secrets.token_hex(8)
+    built = False
     try:
         with tempfile.TemporaryDirectory(prefix="hashbox-signer-source-", dir=output.parent) as context:
             directory = Path(context)
             _prepare_signer_source(source_archive, source_sha256, directory)
-            subprocess.run(["docker", "build", "--quiet", "--iidfile", str(image_id_file),
+            subprocess.run(["docker", "build", "--quiet", "--tag", image_tag,
+                            "--iidfile", str(image_id_file),
                             "-f", str(directory / "Dockerfile.signer"), str(directory)],
                            capture_output=True, check=True, timeout=600)
+            built = True
         image_id = image_id_file.read_text().strip()
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+            _discard_signer_image(image_tag)
             raise SigningError("local signer image identity is invalid")
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or b"").decode(errors="replace")[-600:]
         raise SigningError(f"Docker signer build failed ({error.returncode}): {detail}") from error
     except (OSError, subprocess.TimeoutExpired) as error:
+        if built:
+            _discard_signer_image(image_tag)
         raise SigningError("Docker signer build timed out or could not start") from error
     finally:
         image_id_file.unlink(missing_ok=True)
+    try:
+        _sign_with_image(key, certificate_der, unsigned, output, original,
+                         optional, expected_digest, image_id)
+    finally:
+        _discard_signer_image(image_tag)
+
+
+def _sign_with_image(key: Path, certificate_der: bytes, unsigned: Path, output: Path,
+                     original: bytes, optional: int, expected_digest: bytes,
+                     image_id: str) -> None:
 
     # Discard the parser's writable directory before using the operator key.
     # This also prevents a parser-created symlink from becoming an OpenSSL path.

@@ -25,7 +25,7 @@ from .arm_templates import verify as verify_arm_templates
 from .builder import (_builder_apply, _builder_build, _deallocate_failed_builder,
                       _ensure_builder_running, _finish_existing_build,
                       _refresh_builder_ssh_rule, _retire_builder, _builder_retirement_readback,
-                      _reusable_builder, _revoke_failed_blob_role,
+                      _recover_builder_apply, _reusable_builder, _revoke_failed_blob_role,
                       _sign_base_vhd, _archive_path, _workdir, _resume_builder_install)
 from .cli import AzureCLI, power_codes
 from .cvm import _deallocate_failed_cvm, _deploy_cvm, _resume_cvm, attestor_status
@@ -46,7 +46,8 @@ PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"blob-verified", "gallery-submi
                                                   "definition-submitted"}
 PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
                            "gallery-api-checked"} | RETIREMENT_PHASES | CVM_RESUME_PHASES
-STARTUP_RESUME_PHASES = {"builder-reuse-start-submitted", "builder-created"}
+STARTUP_RESUME_PHASES = {"builder-apply-submitted", "builder-reuse-start-submitted",
+                         "builder-created"}
 SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted",
                          "builder-ready", "resume-builder-wait", "base-vhd-built",
                          "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
@@ -332,6 +333,9 @@ def _resume_locked(root: Path, run_id: str) -> str:
     verify_arm_templates(root)
     advise_attestor(root, operation="builder resume")
     record = state.load(root, run_id)
+    if not record.get("builder_owner_run_id"):
+        borrowers = state.active_builder_borrowers(root, run_id)
+        _require(not borrowers, f"builder is referenced by unfinished runs: {', '.join(borrowers)}")
     if record["phase"] in {"allocated", "source-captured"}:
         return _resume_initial(root, record)
     additional_submitted = re.fullmatch(r"cvm-[0-9a-f]{8}-submitted", record["phase"]) is not None
@@ -339,7 +343,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
                         any(name != record["resources"].get("cvm_name") and
                             item.get("status") in {"reserved", "deployment-submitted", "failed"}
                             for name, item in (record.get("instances") or {}).items()))
-    _require(reserved_pending or additional_submitted or record["phase"] in {"builder-reuse-start-submitted", "builder-created",
+    _require(reserved_pending or additional_submitted or record["phase"] in {"builder-apply-submitted", "builder-reuse-start-submitted", "builder-created",
                                  "source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
@@ -418,6 +422,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _require(profile.builder_image_version in {"auto", record["resources"].get("builder_image_version")},
                      "builder image version differs from saved startup")
             profile = replace(profile, builder_image_version=record["resources"]["builder_image_version"])
+            if previous_phase == "builder-apply-submitted":
+                _recover_builder_apply(root, profile, azure, record)
             _ensure_builder_running(root, azure, record)
             _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
             metadata, cert_b64 = _builder_build(root, profile, azure, record, resume_startup=True)

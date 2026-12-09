@@ -115,6 +115,18 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     state.advance(root, record, "builder-apply-submitted")
     _log("Creating the fresh builder resource group and VM...")
     _tofu(root, ["apply", "-auto-approve", "-input=false", "-no-color", f"-state={tfstate}"], environment, timeout=1800)
+    _recover_builder_apply(root, profile, AzureCLI(profile.subscription_id), record,
+                           environment=environment)
+
+
+def _recover_builder_apply(root: Path, profile: AzureProfile, azure: AzureCLI,
+                           record: dict, *, environment: dict[str, str] | None = None) -> None:
+    """Read completed local OpenTofu outputs and exact Azure builder identity."""
+    _require(record["phase"] == "builder-apply-submitted", "builder apply recovery phase differs")
+    tfstate = state.run_path(root, record["run_id"]) / "builder.tfstate"
+    _require(not tfstate.is_symlink() and tfstate.is_file() and tfstate.stat().st_size <= 16 * 1024 * 1024,
+             "completed local builder state is unavailable; inspect before cleanup")
+    environment = environment or os.environ.copy()
     actual_group = _tofu(root, ["output", f"-state={tfstate}", "-raw", "resource_group"], environment, timeout=30)
     _require(actual_group == record["groups"]["builder"]["name"], "OpenTofu returned another builder group")
     ip = _tofu(root, ["output", f"-state={tfstate}", "-raw", "public_ip"], environment, timeout=30)
@@ -122,7 +134,29 @@ def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
     vm = _tofu(root, ["output", f"-state={tfstate}", "-raw", "vm_name"], environment, timeout=30)
     principal = _tofu(root, ["output", f"-state={tfstate}", "-raw", "builder_principal_id"], environment, timeout=30)
     _require(bool(re.fullmatch(r"[0-9a-fA-F-]{36}", principal)), "builder principal ID is invalid")
-    _group_readback(AzureCLI(profile.subscription_id), record, "builder")
+    expected_vm = "hashbox-builder-" + hashlib.sha256(record["run_id"].encode()).hexdigest()[:10]
+    _require(vm == expected_vm, "OpenTofu builder VM identity differs")
+    _group_readback(azure, record, "builder")
+    group = record["groups"]["builder"]
+    observed_vm = azure.json("vm", "show", "--resource-group", group["name"], "--name", vm, timeout=90)
+    vm_tags = observed_vm.get("tags") or {}
+    _require(observed_vm.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Compute/virtualMachines/" + vm).casefold() and
+             vm_tags.get("hashbox_demo_run") == record["run_id"] and
+             vm_tags.get("hashbox_demo_role") == "builder" and
+             (observed_vm.get("hardwareProfile") or {}).get("vmSize") == profile.builder_size and
+             (observed_vm.get("identity") or {}).get("principalId", "").casefold() == principal.casefold(),
+             "OpenTofu builder VM readback differs")
+    pip_name = vm + "-pip"
+    observed_pip = azure.json("network", "public-ip", "show", "--resource-group", group["name"],
+                              "--name", pip_name, timeout=90)
+    pip_tags = observed_pip.get("tags") or {}
+    _require(observed_pip.get("id", "").casefold() ==
+             (group["id"] + "/providers/Microsoft.Network/publicIPAddresses/" + pip_name).casefold() and
+             observed_pip.get("ipAddress") == ip and
+             pip_tags.get("hashbox_demo_run") == record["run_id"] and
+             pip_tags.get("hashbox_demo_role") == "builder",
+             "OpenTofu builder public IP readback differs")
     record["groups"]["builder"]["observed"] = True
     record["resources"].update(builder_vm_name=vm, builder_public_ip=ip, builder_principal_id=principal)
     state.advance(root, record, "builder-created")
