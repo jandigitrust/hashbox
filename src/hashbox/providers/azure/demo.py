@@ -54,7 +54,8 @@ SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted"
 STARTUP_RESUME_PHASES = {"builder-reuse-start-submitted", "builder-created"}
 
 
-def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
+def _limit_failed_run(root: Path, azure: AzureCLI, record: dict,
+                      *, cvm_name: str | None = None) -> None:
     """Revoke the temporary storage grant, then stop only owned compute."""
     try:
         _revoke_failed_blob_role(root, azure, record)
@@ -69,7 +70,7 @@ def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
         state.record_error(root, record, f"builder deallocation unresolved: {error}")
         _log("Builder deallocation is unresolved; inspect the exact builder group.")
     try:
-        _deallocate_failed_cvm(root, azure, record)
+        _deallocate_failed_cvm(root, azure, record, vm_name=cvm_name)
     except Exception as error:
         state.record_error(root, record, f"CVM deallocation unresolved: {error}")
 
@@ -331,7 +332,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
     record = state.load(root, run_id)
     if record["phase"] in {"allocated", "source-captured"}:
         return _resume_initial(root, record)
-    _require(record["phase"] in {"builder-reuse-start-submitted", "builder-created",
+    additional_submitted = re.fullmatch(r"cvm-[0-9a-f]{8}-submitted", record["phase"]) is not None
+    _require(additional_submitted or record["phase"] in {"builder-reuse-start-submitted", "builder-created",
                                  "source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
@@ -390,7 +392,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
                 account = azure.json("account", "show", timeout=60)
                 _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
                          "Azure CLI subscription differs from the run")
-                _limit_failed_run(root, azure, record)
+                _limit_failed_run(root, azure, record, cvm_name=record.get("pending_instance_name"))
             except Exception as cleanup_error:
                 state.record_error(root, record, f"resume admission resource cleanup unresolved: {cleanup_error}")
                 _log("Failed resume cleanup is unresolved; inspect owned groups with status.")
@@ -439,15 +441,15 @@ def _resume_locked(root: Path, run_id: str) -> str:
             _deploy_cvm(root, profile, azure, record)
             _log(f"Run {run_id} complete: Secure Boot CVM at {record['resources']['cvm_public_ip']}")
             return run_id
-        if previous_phase in PUBLISHED_RESUME_PHASES:
+        if previous_phase in PUBLISHED_RESUME_PHASES or additional_submitted:
             # The Blob was fully verified before the conditional Gallery PUT.
             # No builder restart or repeated upload is needed from this point.
             if previous_phase not in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
-                                      "guest-secure-boot-verified"}:
+                                      "guest-secure-boot-verified"} and not additional_submitted:
                 _account_preflight(azure, profile, builder_required=False)
             _group_readback(azure, record, "image")
             _recover_gallery(root, azure, record, base64.b64encode(cert_der).decode("ascii"))
-            if previous_phase in CVM_RESUME_PHASES:
+            if previous_phase in CVM_RESUME_PHASES or additional_submitted:
                 _builder_retirement_readback(azure, record)
                 _group_readback(azure, record, "cvm")
                 if previous_phase == "cvm-group-create-submitted":
@@ -461,7 +463,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
                 _create_group(root, azure, record, "cvm")
             # A created CVM group has no deployment to recover yet.
             if previous_phase in {"cvm-submitted", "cvm-created", "cvm-start-submitted",
-                                  "guest-secure-boot-verified"}:
+                                  "guest-secure-boot-verified"} or additional_submitted:
                 _resume_cvm(root, profile, azure, record)
             else:
                 _deploy_cvm(root, profile, azure, record)
@@ -490,7 +492,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
         _require(source_digest == digest, "builder source archive differs from the saved run")
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume setup: {type(error).__name__}: {error}")
-        _limit_failed_run(root, azure, record)
+        _limit_failed_run(root, azure, record, cvm_name=record.get("pending_instance_name"))
         raise
     try:
         if previous_phase in {"source-on-builder", "builder-install-resume-submitted"}:
@@ -552,7 +554,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
     except (Exception, KeyboardInterrupt) as error:
         state.record_error(root, record, f"resume: {type(error).__name__}: {error}")
         _log(f"Run {run_id} recovery stopped in phase {record['phase']}: {error}")
-        _limit_failed_run(root, azure, record)
+        _limit_failed_run(root, azure, record, cvm_name=record.get("pending_instance_name"))
         _log("Inspect the exact owned groups before another recovery or cleanup.")
         raise
 

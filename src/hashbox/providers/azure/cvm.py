@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import hashlib
 import ipaddress
 import json
@@ -181,6 +182,8 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
     if vm_name is None:
         record["resources"]["cvm_name"] = vm
     instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
+    if vm_name is not None:
+        record["pending_instance_name"] = vm
     _log("Deploying one Secure Boot Confidential VM from the exact Gallery version...")
     instance["status"] = "deployment-submitted"
     state.save(root, record)
@@ -195,22 +198,72 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
 def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict) -> None:
     """Read back the submitted CVM deployment and rerun guest verification."""
     _group_readback(azure, record, "cvm")
-    vm = record["resources"]["cvm_name"]
-    path = state.run_path(root, record["run_id"]) / "cvm.parameters.json"
-    _require(path.is_file(), "saved CVM deployment request is missing")
+    primary = record["resources"]["cvm_name"]
+    pending = record.get("pending_instance_name")
+    if pending is None:
+        unfinished = [name for name, item in (record.get("instances") or {}).items()
+                      if name != primary and item.get("status") != "verified" and
+                      re.fullmatch(r"cvm-[0-9a-f]{8}", item.get("deployment_label", ""))]
+        _require(len(unfinished) <= 1, "additional CVM recovery target is ambiguous")
+        pending = unfinished[0] if unfinished else None
+    vm = pending or primary
+    instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
+    label = instance.get("deployment_label", "cvm") if pending else "cvm"
+    _require(label == "cvm" if pending is None else
+             re.fullmatch(r"cvm-[0-9a-f]{8}", label) is not None,
+             "saved CVM deployment label is invalid")
+    if re.fullmatch(r"cvm-[0-9a-f]{8}-submitted", record["phase"]):
+        _require(pending is not None and record["phase"] == label + "-submitted",
+                 "submitted additional CVM deployment identity differs")
+    path = state.run_path(root, record["run_id"]) / f"{label}.parameters.json"
+    _require(path.is_file() and not path.is_symlink(), "saved CVM deployment request is missing")
     saved = json.loads(path.read_text(encoding="utf-8"))["parameters"]
-    expected = _cvm_parameters(profile, record, vm)
+    saved_cidr = saved["sshSourceCidr"]["value"]
+    network = ipaddress.ip_network(saved_cidr, strict=True)
+    _require(network.version == 4 and network.prefixlen == 32,
+             "saved CVM SSH source is not an IPv4 /32")
+    expected = _cvm_parameters(replace(profile, ssh_source_cidr=saved_cidr), record, vm)
     _require(saved == {key: {"value": value} for key, value in expected.items()},
              "saved CVM deployment parameters differ")
     response = azure.json("deployment", "group", "show", "--resource-group",
                           record["groups"]["cvm"]["name"], "--name",
-                          f"hbx-cvm-{record['run_id']}", timeout=120)
+                          f"hbx-{label}-{record['run_id']}", timeout=120)
     properties = response.get("properties") or {}
     _require(properties.get("parameters") == saved and
              properties.get("provisioningState") == "Succeeded",
              "CVM deployment is not yet succeeded; inspect before resuming")
-    instance = record.setdefault("instances", {}).setdefault(vm, {"name": vm})
+    if pending is not None:
+        record["pending_instance_name"] = vm
     _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
+
+
+def _refresh_cvm_ssh_rule(root: Path, profile: AzureProfile, azure: AzureCLI,
+                          record: dict, vm: str) -> None:
+    """Reconcile only the exact owned instance's SSH ingress after a CIDR change."""
+    group = record["groups"]["cvm"]
+    name = vm + "-nsg"
+    expected_id = group["id"] + "/providers/Microsoft.Network/networkSecurityGroups/" + name
+    observed = azure.json("network", "nsg", "show", "--resource-group", group["name"],
+                          "--name", name, timeout=120)
+    tags = observed.get("tags") or {}
+    _require(observed.get("id", "").casefold() == expected_id.casefold() and
+             tags.get("hashbox_demo_run") == record["run_id"] and
+             tags.get("hashbox_demo_role") == "cvm" and
+             tags.get("hashbox_demo_instance") == vm,
+             "CVM SSH NSG identity or ownership differs")
+    rules = [item for item in observed.get("securityRules", [])
+             if item.get("name") == "AllowOperatorSSH"]
+    _require(len(rules) == 1, "CVM SSH ingress rule is missing or ambiguous")
+    if rules[0].get("sourceAddressPrefix") == profile.ssh_source_cidr:
+        return
+    updated = azure.json("network", "nsg", "rule", "update", "--resource-group",
+                         group["name"], "--nsg-name", name, "--name", "AllowOperatorSSH",
+                         "--source-address-prefixes", profile.ssh_source_cidr, timeout=180)
+    _require(updated.get("sourceAddressPrefix") == profile.ssh_source_cidr and
+             updated.get("provisioningState") == "Succeeded",
+             "CVM SSH ingress update was not confirmed")
+    record["instances"][vm]["ssh_source_cidr"] = profile.ssh_source_cidr
+    state.save(root, record)
 
 
 def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
@@ -270,8 +323,10 @@ def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
         state.advance(root, record, "cvm-created")
     view = azure.json("vm", "get-instance-view", "--resource-group", group, "--name", vm, timeout=90)
     if "PowerState/deallocated" in power_codes(view):
-        if record.get("cvm_failure_deallocation") == "submitted":
-            record["cvm_failure_deallocation"] = "verified"
+        failure_record = record if vm == record["resources"].get("cvm_name") else instance
+        failure_key = "cvm_failure_deallocation" if failure_record is record else "failure_deallocation"
+        if failure_record.get(failure_key) == "submitted":
+            failure_record[failure_key] = "verified"
             state.save(root, record)
         _require(incoming_phase != "cvm-start-submitted",
                  "submitted CVM start is unconfirmed; inspect status and cleanup")
@@ -291,6 +346,7 @@ def _finish_cvm_deployment(root: Path, profile: AzureProfile, azure: AzureCLI,
     azure_readback["power_state"] = "PowerState/running"
     azure_readback["power_checked_at"] = state.utc_now()
     state.save(root, record)
+    _refresh_cvm_ssh_rule(root, profile, azure, record, vm)
     known_hosts = state.run_path(root, record["run_id"]) / f"{vm}.known_hosts"
     _guest_host_key(azure, group, vm, ip, known_hosts)
     guest = RemoteSSH(ip, profile.ssh_private_key, known_hosts, user="hashbox")
@@ -364,6 +420,8 @@ def _check_attestor(root: Path, record: dict, vm: str, guest: RemoteSSH,
     if vm == record["resources"].get("cvm_name"):
         record["attestor_guest_readback"] = attestor_readback
     if complete_deployment:
+        if record.get("pending_instance_name") == vm:
+            record.pop("pending_instance_name")
         state.advance(root, record, "complete")
     else:
         state.save(root, record)

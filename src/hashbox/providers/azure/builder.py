@@ -277,10 +277,15 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
             _log("Removing the temporary builder Blob role...")
             state.advance(root, record, "blob-role-delete-submitted")
             azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
-            _require(not matching_roles(), "builder Blob role deletion is not yet confirmed")
+            for check in range(3):
+                _require(not matching_roles(), "builder Blob role deletion is not yet confirmed")
+                if check < 2:
+                    time.sleep(2)
         else:
-            _require(incoming_phase == "blob-role-delete-submitted",
-                     "builder Blob role disappeared before its deletion checkpoint")
+            # An empty listing after an interrupted delete may be stale.
+            # Keep the saved ID for explicit cleanup instead of treating it
+            # as proof that an earlier request completed.
+            raise DemoError("builder Blob role absence is unconfirmed after interruption")
         record["resources"].pop("blob_role_assignment_id", None)
         state.advance(root, record, "blob-role-deleted")
     group = record["groups"]["builder"]["name"]
@@ -404,10 +409,12 @@ def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
         record["failure_blob_role_revocation"] = {"status": "submitted", "assignment_id": assignment}
         state.save(root, record)
         azure.call("role", "assignment", "delete", "--ids", assignment, timeout=120)
-        _require(not exact_assignment(), "builder Blob role deletion is not yet confirmed")
+        for check in range(3):
+            _require(not exact_assignment(), "builder Blob role deletion is not yet confirmed")
+            if check < 2:
+                time.sleep(2)
     else:
-        _require(pending or record["phase"] == "blob-role-delete-submitted",
-                 "builder Blob role disappeared before deletion checkpoint")
+        raise DemoError("builder Blob role absence is unconfirmed after interruption")
     record["resources"].pop("blob_role_assignment_id", None)
     record["failure_blob_role_revocation"] = {"status": "verified", "assignment_id": assignment}
     state.save(root, record)

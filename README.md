@@ -258,6 +258,9 @@ zero. `instance create RUN_ID` proposes the next name, such as
 source and Gallery identities, current CVM quota and price, then creates and
 guest-verifies one CVM without rebuilding the image. Run these commands
 sequentially; creating more VMs increases cost.
+`resume RUN_ID` recovers the saved deployment and guest proof for the pending
+additional VM. If the operator's IPv4 `/32` changed, it validates the saved
+request with its original CIDR and updates only that VM's owned SSH rule.
 An older Gallery image without the managed Attestor service needs a fresh run
 before it can be used for new instances through this CLI.
 
