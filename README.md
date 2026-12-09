@@ -234,8 +234,8 @@ the signed VHD on builder. The signing command uses the key file only locally;
 source files are uploaded to the builder, so the operator must ensure they do
 not contain the key in plain, encoded, split or transformed form.
 The archive accepts bounded binary assets while checking known raw and encoded
-forms of the configured key. The local Docker signer inputs are checked against
-the saved source archive before signing, including after `resume`.
+forms of the configured key. The local Docker signer is built from an isolated
+context populated from the saved source archive, including after `resume`.
 Only a freshly encoded public certificate is uploaded, even if the local PEM
 file contains other blocks. The builder is trusted to produce the intended
 EFI/UKI in this path. Transfer

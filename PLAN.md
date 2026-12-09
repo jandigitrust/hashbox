@@ -100,8 +100,8 @@ never deletes the original builder.
 `resume` covers saved builder build, signing, image staging, Blob upload,
 builder retirement, Gallery publication and CVM deployment phases from an
 archive that supports operator-local signing. It verifies the saved archive and
-remote source before continuing, and binds the local Docker signer files to
-their saved archive bytes before signing. An interrupted initial source capture
+remote source before continuing, and builds the local Docker signer from
+an isolated context populated with saved archive bytes. An interrupted initial source capture
 is rescreened before any Azure write; a differing earlier archive is preserved
 in the run directory. It starts an exact owned deallocated builder and can
 restart an interrupted Guix build only when no process or VHD remains,

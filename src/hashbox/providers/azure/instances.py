@@ -7,6 +7,7 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import time
 
@@ -299,6 +300,20 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
             state.save(root, record)
             return
         _group_readback(azure, record, "cvm")
+        label = known[name].get("deployment_label")
+        if isinstance(label, str) and record["phase"] == label + "-submitted":
+            _require(re.fullmatch(r"cvm-[0-9a-f]{8}", label) is not None,
+                     "submitted additional instance label is invalid")
+            request = state.run_path(root, run_id) / f"{label}.parameters.json"
+            _require(request.is_file() and not request.is_symlink(),
+                     "submitted instance deployment request is missing")
+            saved = json.loads(request.read_text(encoding="utf-8"))["parameters"]
+            deployment = azure.json("deployment", "group", "show", "--resource-group",
+                                    group, "--name", f"hbx-{label}-{run_id}", timeout=120)
+            properties = deployment.get("properties") or {}
+            _require(properties.get("parameters") == saved and
+                     properties.get("provisioningState") == "Succeeded",
+                     "submitted instance deployment is still uncertain; resume it before deletion")
         inventory = _inventory(azure, group)
         ids = _owned_resources(record, name, inventory, legacy=bool(known[name].get("legacy")))
         vm = inventory.get(ids["vm"].casefold())

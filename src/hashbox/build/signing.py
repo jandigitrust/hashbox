@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
@@ -17,7 +18,7 @@ import sys
 import tarfile
 import tempfile
 
-from hashbox.build.source_archive import SourceError, collect, sha256_file
+from hashbox.build.source_archive import MAX_ARCHIVE_BYTES, MAX_FILE_BYTES
 from hashbox.project.config import AzureProfile
 
 
@@ -263,24 +264,38 @@ def _docker_signer(image_id: str, work: Path, arguments: list[str], *,
             raise SigningError("signer container cleanup is unverified; stop Docker before retrying")
 
 
-def _verify_signer_source(root: Path, archive_path: Path, expected_sha256: str) -> None:
-    """Bind the local Docker signer inputs to this run's saved source archive."""
+def _prepare_signer_source(archive_path: Path, expected_sha256: str,
+                           destination: Path) -> None:
+    """Populate an isolated Docker context from the verified saved archive."""
     try:
-        if sha256_file(archive_path) != expected_sha256:
+        payload = archive_path.read_bytes()
+        if len(payload) > MAX_ARCHIVE_BYTES or hashlib.sha256(payload).hexdigest() != expected_sha256:
             raise SigningError("saved source archive differs before local signing")
-        current = {path.as_posix() for path in collect(root)
-                   if path.parts[:2] == ("toolchain", "secure-boot")}
-        with tarfile.open(archive_path, "r:gz") as archive:
-            saved = {member.name: member for member in archive.getmembers()
-                     if member.name.startswith("toolchain/secure-boot/")}
-            if ("toolchain/secure-boot/Dockerfile.signer" not in saved or
-                    current != set(saved)):
-                raise SigningError("local signer files differ from saved source")
-            for name, member in saved.items():
-                source = archive.extractfile(member) if member.isfile() else None
-                if source is None or source.read() != (root / name).read_bytes():
-                    raise SigningError("local signer files differ from saved source")
-    except (OSError, tarfile.TarError, SourceError) as error:
+        prefix = "toolchain/secure-boot/"
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+            members = [member for member in archive.getmembers()
+                       if member.name.startswith(prefix)]
+            names = [member.name for member in members]
+            if "toolchain/secure-boot/Dockerfile.signer" not in names or len(names) != len(set(names)):
+                raise SigningError("saved archive has missing or repeated signer files")
+            for member in members:
+                raw = member.name[len(prefix):]
+                relative = PurePosixPath(raw)
+                if (not member.isfile() or not raw or relative.is_absolute() or
+                        relative.as_posix() != raw or ".." in relative.parts or
+                        member.size < 0 or member.size > MAX_FILE_BYTES):
+                    raise SigningError("saved archive has an unsafe signer path")
+                source = archive.extractfile(member)
+                if source is None:
+                    raise SigningError("saved signer source is missing")
+                content = source.read(member.size + 1)
+                if len(content) != member.size:
+                    raise SigningError("saved signer source length differs")
+                target = destination.joinpath(*relative.parts)
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target.write_bytes(content)
+                target.chmod(0o755 if member.mode & 0o111 else 0o644)
+    except (OSError, tarfile.TarError) as error:
         raise SigningError("saved signer source could not be verified") from error
 
 
@@ -293,13 +308,14 @@ def sign(profile: AzureProfile, root: Path, unsigned: Path, output: Path, *,
         raise SigningError("EFI signing files must use the owner-only run directory")
     original = unsigned.read_bytes()
     optional, expected_digest = _image_digest(original)
-    _verify_signer_source(root, source_archive, source_sha256)
-    directory = root / "toolchain/secure-boot"
     image_id_file = output.parent / "signer-image-id"
     try:
-        subprocess.run(["docker", "build", "--quiet", "--iidfile", str(image_id_file),
-                        "-f", str(directory / "Dockerfile.signer"), str(directory)],
-                       capture_output=True, check=True, timeout=600)
+        with tempfile.TemporaryDirectory(prefix="hashbox-signer-source-", dir=output.parent) as context:
+            directory = Path(context)
+            _prepare_signer_source(source_archive, source_sha256, directory)
+            subprocess.run(["docker", "build", "--quiet", "--iidfile", str(image_id_file),
+                            "-f", str(directory / "Dockerfile.signer"), str(directory)],
+                           capture_output=True, check=True, timeout=600)
         image_id = image_id_file.read_text().strip()
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise SigningError("local signer image identity is invalid")
