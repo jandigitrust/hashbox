@@ -296,6 +296,10 @@ the builder. It can also retire a builder whose Blob grant was revoked after
 the full Blob readback. A failed run revokes its temporary Blob grant. If that
 happens before the Blob is fully verified, clean up that run and start a new one;
 cleanup removes that run's builder group along with its other owned groups.
+If Gallery publication fails after the verified Blob, the builder stays retired;
+resume continues publication from the saved Blob identity. An interrupted
+initial source capture can be resumed before any Azure write; the source is
+screened again and a differing prior archive is preserved locally.
 Resume rejects unsupported saved source or certificate identity using local
 checks before contacting Azure. Once the signed VHD is ready, later recovery
 checks the public certificate against the saved digest without opening the

@@ -55,7 +55,9 @@ The guest proof is required before completion. An earlier revision of this
 publication path completed a live run with guest UEFI db verification.
 
 The temporary Blob role is removed after full Blob verification and before
-Gallery publication. The builder is retained deallocated by default with its
+Gallery publication. A Gallery failure leaves the builder retired; recovery
+uses the verified Blob without starting it again. The builder is retained
+deallocated by default with its
 Guix store, disk and public IP. A later run
 may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the

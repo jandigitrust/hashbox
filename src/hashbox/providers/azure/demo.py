@@ -9,13 +9,14 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import tarfile
 import time
 from typing import Any
 
 from hashbox.build.remote import RemoteSSH
 from hashbox.build.signing import certificate_identity
-from hashbox.build.source_archive import create as create_archive
+from hashbox.build.source_archive import create as create_archive, sha256_file
 from hashbox.operation import state
 from hashbox.project.config import load_azure_profile
 from hashbox.source.attestor import advise as advise_attestor
@@ -73,7 +74,7 @@ def _limit_failed_run(root: Path, azure: AzureCLI, record: dict) -> None:
 
 def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict,
                            *, resume_phase: str | None = None) -> None:
-    """Persist the new ordering before the first retirement effect."""
+    """Retire after Blob readback and before Gallery; resume can publish without builder."""
     saved = record.get("pre_retirement_gallery_phase")
     _require(saved is None or saved in {"gallery-submitted", "definition-submitted"},
              "saved Gallery recovery phase is invalid")
@@ -97,6 +98,43 @@ def _retire_before_gallery(root: Path, azure: AzureCLI, record: dict,
         state.advance(root, restored, saved)
         record.clear()
         record.update(restored)
+
+
+def _run_after_source(root: Path, profile: Any, azure: AzureCLI, record: dict,
+                      origin: dict | None) -> str:
+    """Continue a captured fresh run, including recovery from its first checkpoint."""
+    run_id = record["run_id"]
+    _absent_groups(azure, record)
+    _log(f"Selected region: {profile.location}; builder, staging, Gallery and CVM stay there.")
+    _log(f"Run {run_id}: image and CVM groups are reserved by name.")
+    for role, group in record["groups"].items():
+        _log(f"  {role}: {group['name']}")
+    _log(f"  first instance: {record['resources']['cvm_name']}")
+    _log(f"Compute retail: builder ${record['cost']['builder_vm_per_hour']:.3f}/h while running; "
+         f"CVM ${record['cost']['cvm_vm_per_hour']:.3f}/h until cleanup; disks and storage extra.")
+    if origin is None:
+        _log("Creating a fresh builder; this run will retain it deallocated by default.")
+        _builder_apply(root, profile, record)
+    else:
+        state.advance(root, record, "builder-reuse-start-submitted")
+        _log(f"Reusing deallocated builder from run {origin['run_id']} and its Guix store...")
+        _ensure_builder_running(root, azure, record)
+        _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
+        state.advance(root, record, "builder-created")
+    metadata, cert_b64 = _builder_build(root, profile, azure, record)
+    _create_group(root, azure, record, "image")
+    _staging(root, azure, record)
+    _grant_builder_blob(root, azure, record)
+    _stage_blob(root, profile, record)
+    _retire_before_gallery(root, azure, record)
+    _gallery(root, azure, record, cert_b64)
+    _create_group(root, azure, record, "cvm")
+    _deploy_cvm(root, profile, azure, record)
+    _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
+         f"{record['resources']['cvm_public_ip']}")
+    _log(f"Gallery version: {record['resources']['gallery_version_id']}")
+    _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
+    return run_id
 
 
 def regions(root: Path, profile_name: str) -> dict:
@@ -179,37 +217,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
             record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count,
                                        attestor_service_source_sha256=service_sha)
             state.advance(root, record, "source-captured")
-            _absent_groups(azure, record)
-            _log(f"Selected region: {profile.location}; builder, staging, Gallery and CVM stay there.")
-            _log(f"Run {run_id}: image and CVM groups are reserved by name.")
-            for role, group in record["groups"].items():
-                _log(f"  {role}: {group['name']}")
-            _log(f"  first instance: {record['resources']['cvm_name']}")
-            _log(f"Compute retail: builder ${builder_hourly:.3f}/h while running; "
-                 f"CVM ${cvm_hourly:.3f}/h until cleanup; disks and storage extra.")
-            if origin is None:
-                _log("Creating a fresh builder; this run will retain it deallocated by default.")
-                _builder_apply(root, profile, record)
-            else:
-                state.advance(root, record, "builder-reuse-start-submitted")
-                _log(f"Reusing deallocated builder from run {origin['run_id']} and its Guix store...")
-                _ensure_builder_running(root, azure, record)
-                _refresh_builder_ssh_rule(root, azure, record, profile.ssh_source_cidr)
-                state.advance(root, record, "builder-created")
-            metadata, cert_b64 = _builder_build(root, profile, azure, record)
-            _create_group(root, azure, record, "image")
-            _staging(root, azure, record)
-            _grant_builder_blob(root, azure, record)
-            _stage_blob(root, profile, record)
-            _retire_before_gallery(root, azure, record)
-            _gallery(root, azure, record, cert_b64)
-            _create_group(root, azure, record, "cvm")
-            _deploy_cvm(root, profile, azure, record)
-            _log(f"Run {run_id} complete: Secure Boot CVM and managed Attestor ready at "
-                 f"{record['resources']['cvm_public_ip']}")
-            _log(f"Gallery version: {record['resources']['gallery_version_id']}")
-            _log(f"Derived VHD SHA-256: {metadata['derived_vhd_sha256']}")
-            return run_id
+            return _run_after_source(root, profile, azure, record, origin)
         except (Exception, KeyboardInterrupt) as error:
             state.record_error(root, record, f"{type(error).__name__}: {error}")
             _log(f"Run {run_id} failed in phase {record['phase']}: {error}")
@@ -225,12 +233,96 @@ def resume(root: Path, run_id: str) -> str:
             return _resume_locked(root, run_id)
 
 
+def _resume_initial(root: Path, record: dict) -> str:
+    """Recapture an interrupted local archive before any Azure write."""
+    run_id = record["run_id"]
+    profile = load_azure_profile(record["profile"], root)
+    resources = record["resources"]
+    _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
+             profile.builder_size == resources.get("builder_size") and
+             profile.cvm_size == resources.get("cvm_size") and
+             hashlib.sha256(profile.ssh_public_key.encode()).hexdigest() ==
+             resources.get("builder_ssh_public_key_sha256"),
+             "initial resume profile differs from saved run")
+    cert_sha, _ = certificate_identity(profile, root)
+    _require(cert_sha == resources.get("secure_boot_certificate_sha256"),
+             "initial resume certificate differs from saved run")
+    _require(profile.builder_image_version in {"auto", resources.get("builder_image_version")},
+             "initial resume builder image differs from saved run")
+    profile = replace(profile, location=record["location"],
+                      builder_image_version=resources["builder_image_version"])
+    directory = state.run_path(root, run_id)
+    archive = directory / "source.tar.gz"
+    if record["phase"] == "allocated":
+        temporary = directory / f".source-recapture-{secrets.token_hex(8)}.tar.gz"
+        try:
+            source_sha, file_count = create_archive(root, temporary,
+                                                    private_key=profile.secure_boot_key)
+            if archive.exists() or archive.is_symlink():
+                _require(archive.is_file() and not archive.is_symlink(),
+                         "interrupted source archive is not a regular file")
+                if sha256_file(archive) != source_sha:
+                    backup = directory / f".source-interrupted-{secrets.token_hex(8)}.tar.gz"
+                    os.replace(archive, backup)
+                    os.replace(temporary, archive)
+                    _log(f"Preserved differing interrupted source archive as {backup.name}.")
+            else:
+                os.replace(temporary, archive)
+        finally:
+            temporary.unlink(missing_ok=True)
+    else:
+        _require(archive.is_file() and not archive.is_symlink(),
+                 "saved source archive is not a regular file")
+        source_sha = sha256_file(archive)
+        file_count = record["artifacts"].get("source_file_count")
+        _require(source_sha == record["artifacts"].get("source_archive_sha256"),
+                 "saved source archive differs from initial run identity")
+    with tarfile.open(archive, "r:gz") as source:
+        service = source.extractfile("toolchain/attestor/start-guest-service.sh")
+        _require(service is not None, "source archive lacks the managed Attestor service")
+        service_sha = hashlib.sha256(service.read()).hexdigest()
+    if record["phase"] == "allocated":
+        record["artifacts"].update(source_archive_sha256=source_sha, source_file_count=file_count,
+                                   attestor_service_source_sha256=service_sha)
+        state.advance(root, record, "source-captured")
+    else:
+        _require(service_sha == record["artifacts"].get("attestor_service_source_sha256"),
+                 "saved Attestor service differs from initial run identity")
+    azure = AzureCLI(record["subscription_id"])
+    origin = None
+    if record.get("builder_owner_run_id"):
+        origin = state.load(root, record["builder_owner_run_id"])
+        original_group = origin["groups"]["builder"]
+        borrowed_group = record["groups"]["builder"]
+        _require(origin["subscription_id"].casefold() == record["subscription_id"].casefold() and
+                 origin["location"] == record["location"] and
+                 original_group["id"].casefold() == borrowed_group["id"].casefold() and
+                 original_group["name"] == borrowed_group["name"] and
+                 all(origin["resources"].get(key) == resources.get(key)
+                     for key in ("builder_vm_name", "builder_public_ip", "builder_principal_id")) and
+                 not any(borrower != run_id for borrower in
+                         state.active_builder_borrowers(root, origin["run_id"])),
+                 "borrowed builder identity or availability differs from initial run")
+    profile = _account_preflight(azure, profile, builder_required=origin is None)
+    if origin is not None:
+        _require(_reusable_builder(azure, origin),
+                 "borrowed builder is no longer deallocated and reusable")
+    try:
+        return _run_after_source(root, profile, azure, record, origin)
+    except (Exception, KeyboardInterrupt) as error:
+        state.record_error(root, record, f"initial resume: {type(error).__name__}: {error}")
+        _limit_failed_run(root, azure, record)
+        raise
+
+
 def _resume_locked(root: Path, run_id: str) -> str:
     """Resume saved build, signing, publication and CVM phases by exact readback."""
     os.umask(0o077)
     verify_arm_templates(root)
     advise_attestor(root, operation="builder resume")
     record = state.load(root, run_id)
+    if record["phase"] in {"allocated", "source-captured"}:
+        return _resume_initial(root, record)
     _require(record["phase"] in {"source-on-builder", "builder-install-resume-submitted",
                                  "builder-ready", "resume-builder-wait", "blob-role-created",
                                  "base-vhd-built", "unsigned-entry-prepare-submitted",
