@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 import time
+import uuid
 
 from hashbox.build.remote import RemoteSSH
 from hashbox.operation import state
@@ -17,22 +19,35 @@ from .resources import _deployment, _json_file
 
 
 def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
-    group = record["groups"]["image"]["name"]
     account = f"hbxd{record['run_id']}"
-    blob_name = f"hashbox-demo-{record['run_id']}.vhd"
     tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "image"}
     _log("Creating private VHD staging storage...")
     response = _deployment(root, azure, record, "image", "staging",
                            "infra/providers/azure/cvm/staging.arm.json",
-                           {"storageAccountName": account, "location": record["location"], "resourceTags": tags})
+                           {"storageAccountName": account, "location": record["location"], "resourceTags": tags},
+                           pre_phases={"image-group-created"})
+    _staging_readback(root, azure, record, response)
+
+
+def _staging_readback(root: Path, azure: AzureCLI, record: dict, response: dict,
+                      *, checkpoint: bool = True) -> None:
+    group = record["groups"]["image"]["name"]
+    account = f"hbxd{record['run_id']}"
+    blob_name = f"hashbox-demo-{record['run_id']}.vhd"
+    _require((response.get("properties") or {}).get("provisioningState") == "Succeeded",
+             "staging deployment has not succeeded; retry readback later")
     outputs = response["properties"].get("outputs") or {}
     storage_id = outputs.get("storageAccountId", {}).get("value")
     endpoint = outputs.get("blobEndpoint", {}).get("value")
-    _require(isinstance(storage_id, str) and storage_id.lower().endswith(f"/storageaccounts/{account}"),
+    expected_id = record["groups"]["image"]["id"] + f"/providers/Microsoft.Storage/storageAccounts/{account}"
+    _require(isinstance(storage_id, str) and storage_id.casefold() == expected_id.casefold(),
              "staging storage account ID differs")
     _require(endpoint == f"https://{account}.blob.core.windows.net/", "staging Blob endpoint differs")
     observed = azure.json("storage", "account", "show", "--resource-group", group, "--name", account)
-    _require(observed.get("id", "").casefold() == storage_id.casefold(), "staging storage ID readback differs")
+    _require(observed.get("id", "").casefold() == storage_id.casefold() and
+             (observed.get("tags") or {}).get("hashbox_demo_run") == record["run_id"] and
+             (observed.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "staging storage identity or ownership tags differ")
     _require(observed.get("allowBlobPublicAccess") is False and observed.get("allowSharedKeyAccess") is True,
              "staging storage access policy differs from the private Gallery-import route")
     container = azure.json("storage", "container-rm", "show", "--resource-group", group,
@@ -40,29 +55,92 @@ def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
     _require((container.get("publicAccess") or "None").casefold() == "none", "staging container is public")
     record["resources"].update(storage_account_name=account, storage_account_id=storage_id,
                                blob_name=blob_name, blob_uri=endpoint + "vhds/" + blob_name)
-    state.advance(root, record, "staging-created")
+    if checkpoint:
+        state.advance(root, record, "staging-created")
+
+
+def _recover_staging(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Read the exact submitted deployment; never replay an uncertain ARM write."""
+    directory = state.run_path(root, record["run_id"])
+    params = directory / "staging.parameters.json"
+    _require(params.is_file(), "saved staging request is missing")
+    saved = json.loads(params.read_text(encoding="utf-8"))["parameters"]
+    expected = {"storageAccountName": f"hbxd{record['run_id']}",
+                "location": record["location"],
+                "resourceTags": {"hashbox_demo_run": record["run_id"],
+                                 "hashbox_demo_role": "image"}}
+    _require(saved == {key: {"value": value} for key, value in expected.items()},
+             "saved staging request differs from this run")
+    response = azure.json("deployment", "group", "show", "--resource-group",
+                          record["groups"]["image"]["name"], "--name",
+                          f"hbx-staging-{record['run_id']}")
+    _require((response.get("properties") or {}).get("parameters") == saved,
+             "Azure staging deployment parameters differ from the saved request")
+    _staging_readback(root, azure, record, response,
+                      checkpoint=record["phase"] in {"staging-submitted", "staging-created"})
 
 
 def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
+    existing = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
+                          "--assignee-object-id", principal,
+                          "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+    _require(isinstance(existing, list) and not any(
+        item.get("scope", "").casefold() == storage_id.casefold() and
+        item.get("principalId", "").casefold() == principal.casefold() and
+        item.get("roleDefinitionId", "").casefold().endswith(
+            "/ba92f5b4-2d11-453d-a403-e96b0029c9fe") for item in existing),
+        "builder already has a Blob grant on this storage account")
+    assignment_name = str(uuid.uuid4())
+    assignment_id = (storage_id + "/providers/Microsoft.Authorization/roleAssignments/" +
+                     assignment_name)
+    record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-create-submitted")
     assignment = azure.json(
         "role", "assignment", "create", "--assignee-object-id", principal,
         "--assignee-principal-type", "ServicePrincipal", "--role", "Storage Blob Data Contributor",
-        "--scope", storage_id, timeout=180,
+        "--scope", storage_id, "--name", assignment_name, timeout=180,
     )
-    assignment_id = assignment.get("id") if isinstance(assignment, dict) else None
-    _require(isinstance(assignment_id, str) and assignment_id.casefold().startswith(
-             (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
+    _require(isinstance(assignment, dict) and
+             assignment.get("id", "").casefold() == assignment_id.casefold(),
              "builder Blob role assignment readback differs")
-    _require(assignment.get("principalId", "").casefold() == principal.casefold(),
-             "builder Blob role principal differs")
+    _require(assignment.get("principalId", "").casefold() == principal.casefold() and
+             assignment.get("scope", "").casefold() == storage_id.casefold() and
+             assignment.get("roleDefinitionId", "").casefold().endswith(
+                 "/ba92f5b4-2d11-453d-a403-e96b0029c9fe"),
+             "builder Blob role principal, scope or definition differs")
     record["resources"]["blob_role_assignment_id"] = assignment_id
     state.advance(root, record, "blob-role-created")
 
 
-def _stage_blob(root: Path, profile: AzureProfile, record: dict) -> None:
+def _recover_builder_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
+    """Accept only the one exact role assignment created for this builder."""
+    storage_id = record["resources"]["storage_account_id"]
+    principal = record["resources"]["builder_principal_id"]
+    saved = record["resources"].get("blob_role_assignment_id")
+    _require(isinstance(saved, str) and saved.casefold().startswith(
+             (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
+             "builder Blob grant has no pre-recorded assignment identity")
+    assignments = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
+                             "--assignee-object-id", principal,
+                             "--fill-principal-name", "false",
+                             "--fill-role-definition-name", "false")
+    _require(isinstance(assignments, list), "Blob role assignment readback is invalid")
+    matches = [item for item in assignments if
+               item.get("id", "").casefold() == saved.casefold() and
+               item.get("scope", "").casefold() == storage_id.casefold() and
+               item.get("principalId", "").casefold() == principal.casefold() and
+               item.get("roleDefinitionId", "").casefold().endswith(
+                   "/ba92f5b4-2d11-453d-a403-e96b0029c9fe") and
+               item.get("id", "").casefold().startswith(
+                   (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold())]
+    _require(len(matches) == 1, "expected one exact builder Blob role; inspect before retry")
+    if record["phase"] in {"blob-role-create-submitted", "blob-role-created"}:
+        state.advance(root, record, "blob-role-created")
+
+
+def _stage_blob(root: Path, profile: AzureProfile, record: dict, *, upload: bool = True) -> None:
     resources = record["resources"]
     remote = RemoteSSH(resources["builder_public_ip"], profile.ssh_private_key,
                        state.run_path(root, record["run_id"]) / "builder.known_hosts")
@@ -82,15 +160,26 @@ def _stage_blob(root: Path, profile: AzureProfile, record: dict) -> None:
             if attempt == 29:
                 raise DemoError("builder Blob data-plane role did not become effective")
             time.sleep(20)
-    _log("Uploading the signed VHD as a new Page Blob from the builder...")
-    state.advance(root, record, "blob-upload-submitted")
-    upload = (
-        f"az storage blob upload --account-name {account} --container-name vhds "
-        f"--name {blob} --file {source} --type page --auth-mode login "
-        "--overwrite false --output none"
-    )
-    remote.run_logged("blob-upload", upload, timeout=7200)
+    if upload:
+        _log("Uploading the signed VHD as a new Page Blob from the builder...")
+        state.advance(root, record, "blob-upload-submitted")
+        command = (
+            f"az storage blob upload --account-name {account} --container-name vhds "
+            f"--name {blob} --file {source} --type page --auth-mode login "
+            "--overwrite false --output none"
+        )
+        remote.run_logged("blob-upload", command, timeout=7200)
+    # A resumed upload must already exist; never replay a possibly completed write.
+    size_text = remote.run(["az", "storage", "blob", "show", "--account-name", account,
+                            "--container-name", "vhds", "--name", blob, "--auth-mode", "login",
+                            "--query", "properties.contentLength", "--output", "tsv"], timeout=90)
+    _require(int(size_text) == record["artifacts"]["derived_vhd_size"], "staged Blob size differs")
+    kind = remote.run(["az", "storage", "blob", "show", "--account-name", account,
+                       "--container-name", "vhds", "--name", blob, "--auth-mode", "login",
+                       "--query", "properties.blobType", "--output", "tsv"], timeout=90)
+    _require(kind == "PageBlob", "staged Blob is not a Page Blob")
     _log("Downloading the staged Blob on the builder for a full SHA-256 readback...")
+    remote.run(["rm", "-f", "--", readback], timeout=60)
     download = (
         f"az storage blob download --account-name {account} --container-name vhds "
         f"--name {blob} --file {readback} --auth-mode login --overwrite false --output none"
@@ -98,12 +187,9 @@ def _stage_blob(root: Path, profile: AzureProfile, record: dict) -> None:
     remote.run_logged("blob-readback", download, timeout=7200)
     digest = remote.run(["sha256sum", readback], timeout=120).split()[0]
     _require(digest == record["artifacts"]["derived_vhd_sha256"], "staged Blob bytes differ from signed VHD")
-    size_text = remote.run(["az", "storage", "blob", "show", "--account-name", account,
-                            "--container-name", "vhds", "--name", blob, "--auth-mode", "login",
-                            "--query", "properties.contentLength", "--output", "tsv"], timeout=90)
-    _require(int(size_text) == record["artifacts"]["derived_vhd_size"], "staged Blob size differs")
     remote.run(["rm", "--", readback], timeout=60)
-    state.advance(root, record, "blob-verified")
+    if record["phase"] in {"blob-upload-submitted", "blob-verified"}:
+        state.advance(root, record, "blob-verified")
 
 
 def _version_request(record: dict, tags: dict[str, str], cert_b64: str) -> dict:
@@ -158,7 +244,25 @@ def _wait_version(azure: AzureCLI, version_id: str) -> None:
     raise DemoError("Gallery version did not finish within 90 minutes")
 
 
-def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
+
+def _read_image_deployment(root: Path, azure: AzureCLI, record: dict,
+                           label: str, parameters: dict) -> None:
+    """Reconcile an already submitted Gallery ARM request by exact readback."""
+    path = state.run_path(root, record["run_id"]) / f"{label}.parameters.json"
+    _require(path.is_file(), f"saved {label} ARM request is missing")
+    saved = json.loads(path.read_text(encoding="utf-8"))["parameters"]
+    _require(saved == {key: {"value": value} for key, value in parameters.items()},
+             f"saved {label} ARM request differs from this run")
+    response = azure.json("deployment", "group", "show", "--resource-group",
+                          record["groups"]["image"]["name"], "--name",
+                          f"hbx-{label}-{record['run_id']}")
+    properties = response.get("properties") or {}
+    _require(properties.get("parameters") == saved and
+             properties.get("provisioningState") == "Succeeded",
+             f"submitted {label} ARM deployment has not succeeded")
+
+
+def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str, *, resume: str | None = None) -> None:
     group = record["groups"]["image"]["name"]
     run_id = record["run_id"]
     gallery = f"HbxDemo{run_id}"
@@ -167,9 +271,24 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
     tags = {"hashbox_demo_run": run_id, "hashbox_demo_role": "image"}
     common = {"galleryName": gallery, "location": record["location"], "resourceTags": tags}
     _log("Creating the run-owned Compute Gallery and image definition...")
-    _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json", common)
-    _deployment(root, azure, record, "image", "definition", "infra/providers/azure/cvm/gallery-definition.arm.json",
-                {**common, "imageDefinitionName": definition})
+    if resume in {"gallery-submitted", "definition-submitted"}:
+        _read_image_deployment(root, azure, record, "gallery", common)
+    else:
+        _deployment(root, azure, record, "image", "gallery", "infra/providers/azure/cvm/gallery.arm.json",
+                    common, pre_phases={"builder-retained", "builder-retired"})
+    gallery_readback = azure.json("sig", "show", "--resource-group", group, "--gallery-name", gallery)
+    _require(gallery_readback.get("id", "").casefold() ==
+             (record["groups"]["image"]["id"] +
+              f"/providers/Microsoft.Compute/galleries/{gallery}").casefold() and
+             (gallery_readback.get("tags") or {}).get("hashbox_demo_run") == run_id and
+             (gallery_readback.get("tags") or {}).get("hashbox_demo_role") == "image",
+             "Gallery ID or ownership differs")
+    definition_parameters = {**common, "imageDefinitionName": definition}
+    if resume == "definition-submitted":
+        _read_image_deployment(root, azure, record, "definition", definition_parameters)
+    else:
+        _deployment(root, azure, record, "image", "definition", "infra/providers/azure/cvm/gallery-definition.arm.json",
+                    definition_parameters, pre_phases={"gallery-submitted"})
     image = azure.json("sig", "image-definition", "show", "--resource-group", group,
                        "--gallery-name", gallery, "--gallery-image-definition", definition)
     expected_image_id = (record["groups"]["image"]["id"] +
@@ -189,8 +308,17 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
     version_tags = {**tags, "artifact_sha256": record["artifacts"]["derived_vhd_sha256"],
                     "uefi_db_sha256": record["artifacts"]["uefi_db_certificate_sha256"]}
     body_path = state.run_path(root, run_id) / "version-1-0-0.request.json"
-    _require(not body_path.exists(), "Gallery REST request file already exists")
-    _json_file(body_path, _version_request(record, version_tags, cert_b64))
+    request = _version_request(record, version_tags, cert_b64)
+    if body_path.exists() or body_path.is_symlink():
+        # A stop after writing this file, but before the PUT checkpoint, may
+        # leave the definition phase saved. Reuse only the exact saved bytes.
+        expected = (json.dumps(request, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        _require(resume == "definition-submitted" and not record.get("gallery_publication") and
+                 body_path.is_file() and not body_path.is_symlink() and
+                 body_path.read_bytes() == expected,
+                 "saved Gallery request differs before publication")
+    else:
+        _json_file(body_path, request)
     record["resources"].update(gallery_name=gallery, image_definition_name=definition,
                                gallery_version=version, gallery_version_id=version_id)
     record["gallery_publication"] = {
@@ -207,6 +335,36 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
     _wait_version(azure, version_id)
     state.advance(root, record, "gallery-version-provisioned")
 
+    _gallery_readback(root, azure, record, cert_b64)
+
+
+def _recover_gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
+    """Finish only the exact saved conditional PUT; never send it again."""
+    publication = record.get("gallery_publication") or {}
+    version_id = record["resources"].get("gallery_version_id")
+    body_path = state.run_path(root, record["run_id"]) / "version-1-0-0.request.json"
+    _require(version_id and publication.get("version_id") == version_id and
+             publication.get("transport") == "rest" and
+             publication.get("conditional_header") == "If-None-Match=*" and
+             publication.get("request_file") == body_path.name and body_path.is_file() and
+             hashlib.sha256(body_path.read_bytes()).hexdigest() == publication.get("request_sha256"),
+             "saved Gallery PUT identity or request digest differs")
+    tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "image",
+            "artifact_sha256": record["artifacts"]["derived_vhd_sha256"],
+            "uefi_db_sha256": record["artifacts"]["uefi_db_certificate_sha256"]}
+    _require(json.loads(body_path.read_text(encoding="utf-8")) ==
+             _version_request(record, tags, cert_b64),
+             "saved Gallery PUT body differs from the verified signed VHD")
+    _wait_version(azure, version_id)
+    _gallery_readback(root, azure, record, cert_b64)
+
+
+def _gallery_readback(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
+    version_id = record["resources"]["gallery_version_id"]
+    url = f"https://management.azure.com{version_id}?api-version=2025-12-03"
+    version_tags = {"hashbox_demo_run": record["run_id"], "hashbox_demo_role": "image",
+                    "artifact_sha256": record["artifacts"]["derived_vhd_sha256"],
+                    "uefi_db_sha256": record["artifacts"]["uefi_db_certificate_sha256"]}
     observed = azure.json("rest", "--method", "get", "--url", url, timeout=120)
     properties = observed.get("properties") or {}
     _require(observed.get("id", "").casefold() == version_id.casefold() and
@@ -234,4 +392,6 @@ def _gallery(root: Path, azure: AzureCLI, record: dict, cert_b64: str) -> None:
             raise DemoError(record["blocker"])
     record["gallery_api_certificate_observed"] = bool(values)
     record["gallery_publication"]["readback"] = "certificate-present" if values else "omitted-guest-required"
-    state.advance(root, record, "gallery-api-checked")
+    if record["phase"] in {"gallery-version-put-submitted", "gallery-version-provisioned",
+                           "gallery-api-checked"}:
+        state.advance(root, record, "gallery-api-checked")

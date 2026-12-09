@@ -2,38 +2,35 @@
 # Derive a Secure Boot VHD from the exact Guix base VHD without a Git release bundle.
 set -eu
 
-if [ "$#" -ne 3 ]; then
-  echo "usage: $0 BASE.vhd SOURCE_ARCHIVE_SHA256 OUTPUT_DIRECTORY" >&2
+if [ "$#" -ne 5 ]; then
+  echo "usage: $0 BASE.vhd SOURCE_ARCHIVE_SHA256 OUTPUT_DIRECTORY SIGNED.EFI CERTIFICATE.pem" >&2
   exit 2
 fi
 base=$1
 source_sha=$2
 output=$3
+signed=$4
+pem=$5
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 case "$source_sha" in
   *[!0-9a-f]*|'') echo "error: invalid source archive digest" >&2; exit 2 ;;
 esac
 [ "${#source_sha}" -eq 64 ] || { echo "error: invalid source archive digest" >&2; exit 2; }
 [ -f "$base" ] && [ ! -L "$base" ] || { echo "error: base VHD is missing" >&2; exit 2; }
+[ -f "$signed" ] && [ ! -L "$signed" ] || { echo "error: signed EFI entry is missing" >&2; exit 2; }
+[ -f "$pem" ] && [ ! -L "$pem" ] || { echo "error: public certificate is missing" >&2; exit 2; }
 [ ! -e "$output" ] && [ ! -L "$output" ] || {
   echo "error: output directory already exists" >&2
   exit 2
 }
-for tool in cmp mcopy openssl python3 sbsign sbverify sha256sum; do
+for tool in cmp mcopy openssl python3 sbverify sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: missing Secure Boot tool: $tool" >&2; exit 127; }
 done
-[ -d /dev/shm ] && [ "$(stat -f -c %T /dev/shm)" = tmpfs ] || {
-  echo "error: /dev/shm must be tmpfs for the disposable signing key" >&2
-  exit 1
-}
 umask 077
-secrets=$(mktemp -d /dev/shm/hashbox-demo-sign.XXXXXX)
 work=$(mktemp -d "${TMPDIR:-/tmp}/hashbox-demo-uki.XXXXXX")
 cleanup() {
   status=$?
   trap - EXIT HUP INT TERM
-  rm -f -- "$secrets/db.key"
-  rmdir -- "$secrets" || status=1
   rm -rf -- "$work"
   exit "$status"
 }
@@ -46,21 +43,14 @@ mkdir -m 0700 -- "$output"
 artifact=$output/HashBox-demo-secureboot-x86_64.vhd
 certificate=$output/uefi-db.der
 metadata=$output/metadata.json
-key=$secrets/db.key
-pem=$work/db.pem
 unsigned=$work/BOOTX64.unsigned.EFI
-signed=$work/BOOTX64.signed.EFI
 observed=$work/BOOTX64.observed.EFI
 
 python3 -I -B "$project_dir/toolchain/disk/vhd.py" check "$base" >/dev/null
-openssl req -new -x509 -newkey rsa:3072 -sha256 -nodes \
-  -keyout "$key" -out "$pem" -days 7 -subj /CN=HashBox-Demo-UEFI-DB >/dev/null 2>&1
-chmod 0600 "$key"
 openssl x509 -in "$pem" -outform DER -out "$certificate"
 cp --reflink=never --sparse=always -- "$base" "$artifact"
 python3 -I -B "$project_dir/toolchain/secure-boot/uki.py" \
   --source-artifact "$base" --output "$unsigned"
-sbsign --key "$key" --cert "$pem" --output "$signed" "$unsigned" >/dev/null
 sbverify --cert "$pem" "$signed" >/dev/null
 python3 -I -B - "$unsigned" "$signed" "$project_dir" <<'PY'
 from pathlib import Path
@@ -69,10 +59,6 @@ sys.path.insert(0, str(Path(sys.argv[3]) / 'toolchain/secure-boot'))
 import uki
 uki.verify_signed_payload(Path(sys.argv[1]).read_bytes(), Path(sys.argv[2]).read_bytes())
 PY
-# The private key is no longer needed after the signed entry is verified.
-rm -- "$key"
-key=
-
 offset=$(python3 -I -B - "$artifact" "$project_dir" <<'PY'
 from pathlib import Path
 import sys

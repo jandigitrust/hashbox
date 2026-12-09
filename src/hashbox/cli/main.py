@@ -33,10 +33,10 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--group", help="CVM resource group name; default: hbx-demo-RUN_ID-cvm-rg")
     run.add_argument("--name", help="first instance name; default: hbx-demo-RUN_ID_PREFIX")
     run.add_argument("--delete-builder", action="store_true",
-                     help="create a fresh builder and delete it after publication")
+                     help="create a fresh builder and delete it after Blob verification, before Gallery publication")
     run.add_argument("--fresh-builder", action="store_true",
                      help="create a new retained builder instead of reusing a compatible one")
-    resume = commands.add_parser("resume", help="continue an existing builder after transport loss")
+    resume = commands.add_parser("resume", help="resume an interrupted run with exact resource readback")
     resume.add_argument("run_id")
     status = commands.add_parser("status", help="read local state and fresh Azure status")
     status.add_argument("run_id")

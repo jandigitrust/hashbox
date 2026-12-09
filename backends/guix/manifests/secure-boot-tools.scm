@@ -1,7 +1,7 @@
 ;; Tool closure for deriving the non-promotable Secure Boot capability image.
 ;; Package resolution is pinned by backends/guix/channels.scm and must run
-;; through the authenticated Guix launcher. The private signing key is an external runtime input and
-;; is deliberately not represented in this manifest.
+;; through the authenticated Guix launcher. Signing happens on the operator's
+;; host; the private key is not an input to the builder's Guix environment.
 (use-modules (guix profiles))
 (load (string-append (dirname (current-filename)) "/uki-tools.scm"))
 

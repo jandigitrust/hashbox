@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
+import re
 from pathlib import Path
 import stat
+import subprocess
 import tarfile
 
 EXCLUDED = {
@@ -57,11 +60,52 @@ def collect(root: Path) -> list[Path]:
     return files
 
 
-def create(root: Path, output: Path) -> tuple[str, int]:
+def _private_key_encodings(private_key: Path, key_bytes: bytes) -> list[bytes]:
+    """Recognize the original PEM and common DER re-encodings in source text."""
+    values: list[bytes] = []
+
+    def add_encodings(data: bytes) -> None:
+        values.append(data)
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = encode(data)
+            values.extend((encoded, encoded.rstrip(b"=")))
+        hexadecimal = data.hex().encode("ascii")
+        values.extend((hexadecimal, hexadecimal.upper()))
+
+    add_encodings(key_bytes)
+    for block in re.finditer(
+            rb"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\s*(.*?)\s*-----END \1-----",
+            key_bytes, flags=re.S):
+        add_encodings(base64.b64decode(re.sub(rb"\s+", b"", block.group(2)), validate=True))
+    for command in (
+            ["openssl", "pkey", "-in", str(private_key), "-passin", "pass:", "-outform", "DER"],
+            ["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", str(private_key),
+             "-passin", "pass:", "-outform", "DER"],
+            ["openssl", "rsa", "-traditional", "-in", str(private_key), "-passin", "pass:",
+             "-outform", "DER"]):
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=20, check=True)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise SourceError("Secure Boot private key could not be checked for alternate encodings") from error
+        der = result.stdout
+        if not der:
+            raise SourceError("Secure Boot private key DER encoding is empty")
+        add_encodings(der)
+    return values
+
+
+def create(root: Path, output: Path, *, private_key: Path) -> tuple[str, int]:
     """Write a no-replace .tar.gz and return its digest and source file count."""
     if output.exists() or output.is_symlink():
         raise SourceError(f"source archive already exists: {output}")
+    if private_key is None:
+        raise SourceError("Secure Boot private key is required for source archive screening")
     files = collect(root)
+    key_info = private_key.stat()
+    key_bytes = private_key.read_bytes()
+    if not key_bytes:
+        raise SourceError("Secure Boot private key is empty")
+    encoded_keys = _private_key_encodings(private_key, key_bytes)
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with output.open("xb") as target:
@@ -73,6 +117,18 @@ def create(root: Path, output: Path) -> tuple[str, int]:
                         metadata = path.lstat()
                         if len(content) != metadata.st_size or not stat.S_ISREG(metadata.st_mode):
                             raise SourceError(f"source changed while archived: {relative}")
+                        if key_info and ((metadata.st_dev, metadata.st_ino) ==
+                                         (key_info.st_dev, key_info.st_ino) or key_bytes in content):
+                            raise SourceError(f"source contains the Secure Boot private key: {relative}")
+                        # Check byte content for known key forms without rejecting
+                        # ordinary binary assets. Split or transformed secrets
+                        # still require an operator source review.
+                        compact = re.sub(rb"\s+", b"", content)
+                        if (re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", content) or
+                                (b"PuTTY-" + b"User-Key-File-") in content or
+                                any(len(value) >= 256 and (value in content or value in compact)
+                                    for value in encoded_keys)):
+                            raise SourceError(f"source contains private-key material: {relative}")
                         entry = tarfile.TarInfo(relative.as_posix())
                         entry.size = len(content)
                         entry.mode = 0o755 if metadata.st_mode & 0o111 else 0o644

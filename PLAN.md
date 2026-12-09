@@ -11,7 +11,8 @@ guest.
 Keep one operator journey in Python, Guix and Azure:
 
 ```text
-local Python CLI -> owned Azure builder -> Guix Gen2 VHD -> signed VHD
+local Python CLI -> owned Azure builder -> Guix Gen2 VHD -> unsigned EFI/UKI
+                 -> operator-local signing -> signed EFI/UKI -> builder VHD
                  -> private Page Blob -> exact Gallery version -> first CVM
                                                        -> optional more CVMs
 ```
@@ -34,8 +35,8 @@ does not change an existing Gallery version. Shepherd starts the embedded
 collector on every guest boot; the CLI saves its OCI digest and readiness
 readback for each newly created CVM. Evidence appraisal is outside HashBox.
 
-Keep the pinned Guix image inputs, post-build disposable Secure Boot signing
-key, private Blob byte readback, exact resource group ownership, cost display
+Keep the pinned Guix image inputs, operator-local Secure Boot private key,
+private Blob byte readback, exact resource group ownership, cost display
 and explicit cleanup. Do not add a test suite, QEMU, guard, Trusted Launch
 probe or generic workflow engine. The CLI does not appraise evidence or claim
 attestation. The Gallery definition's
@@ -68,7 +69,8 @@ root and owner-only run state.
 
 The profile names one subscription, region, builder and CVM size, exact
 Ubuntu builder image version or an admitted resolution, SSH public-key file
-and operator IPv4 `/32`. `hashbox.toml` remains only the project root marker.
+and operator IPv4 `/32`, plus local Secure Boot key and public certificate
+paths. `hashbox.toml` remains only the project root marker.
 No SSH-agent or default-key selection is used.
 Azure CLI and OpenTofu calls receive the profile's explicit subscription ID;
 the Azure CLI default subscription need not match.
@@ -95,33 +97,64 @@ the Guix store remains cached. `--fresh-builder` bypasses reuse;
 `--delete-builder` creates and removes a fresh builder. Borrower cleanup
 never deletes the original builder.
 
-`resume` is limited to an existing builder at `source-on-builder`,
-`builder-install-resume-submitted`, `builder-ready`, `resume-builder-wait` or
-`blob-role-created`. It verifies the saved archive and
-remote source before continuing. It starts an exact owned deallocated builder
-and can restart an interrupted Guix build only when no process or VHD remains,
-with a bounded attempt count. It does not replay an uncertain Gallery
-write. `status` reads current Azure facts. `cleanup` checks exact group IDs
+`resume` covers saved builder build, signing, image staging, Blob upload,
+builder retirement, Gallery publication and CVM deployment phases from an
+archive that supports operator-local signing. It verifies the saved archive and
+remote source before continuing, and builds the local Docker signer from
+an isolated context populated with saved archive bytes. An interrupted initial source capture
+is rescreened before any Azure write; a differing earlier archive is preserved
+in the run directory. It starts an exact owned deallocated builder and can
+restart an interrupted Guix build only when no process or VHD remains,
+with a bounded attempt count. A signing retry replaces only that run's own
+scratch files. Legacy archives with builder-generated signing keys cannot be
+resumed through this path. Image group, staging deployment and Blob role
+recovery reads back exact ownership and saved parameters without replaying an
+uncertain write. A completed Page Blob is downloaded and hashed again; a
+submitted Gallery PUT is read back against the saved request and is never
+replayed. A missing or incomplete resource after an uncertain submission
+requires `status`, explicit cleanup and a fresh run. Submitted VM start,
+deallocation and group/role deletion are not resent without confirmed readback.
+Failure handling revokes the exact temporary builder Blob grant; resume after
+revocation before full Blob verification requires cleanup and a fresh run.
+Once the Blob is verified, retirement and Gallery setup can resume without
+builder access. Cleanup removes that run's builder group. A resumed CVM must
+match the saved deployment and repeats the guest Secure Boot/vTPM/Attestor proof.
+Legacy source archives or runs lacking the saved local-signing certificate
+identity are rejected locally without contacting Azure. For a current-format
+run whose local resume admission fails, the controller verifies the Azure
+subscription and exact resource ownership, then attempts to revoke its
+temporary Blob grant and deallocate the builder VM and CVM; unconfirmed cleanup requires
+explicit `status` and cleanup. Recovery
+after `signed-vhd-ready` needs the saved public
+certificate, while any phase that can repeat signing also needs the private key.
+`status` reads current Azure facts. `cleanup` checks exact group IDs
 and run tags before deleting CVM, image and builder groups in that order.
 Owner-only run records and request bodies remain under `.local/`.
 
 ## Fresh-run steps
 
 1. Resolve the explicit profile, Azure subscription, providers, region, VM
-   sizes, vCPU quota, current retail compute prices and SSH key pair. Capture
-   a bounded history-free source archive and reserve three fresh group names.
+   sizes, vCPU quota, current retail compute prices and SSH key pair. Check
+   that source contains no encoded, split or transformed signing-key material;
+   the archive filter cannot prove this. Capture a bounded history-free source
+   archive and reserve three fresh group names.
 2. Reuse an exact compatible builder or create a new one with OpenTofu. Pin
    its SSH host key, upload the
    exact archive, install Guix and Azure CLI, build the pinned Attestor OCI
    archive on the builder, and build the raw and fixed VHD with it embedded.
-3. After the build finishes, sign the default EFI entry with a disposable key
-   in builder tmpfs. Verify the signed VHD and public UEFI DB certificate,
-   record their SHA-256 values, and verify private key workspace removal.
+3. After the build finishes, derive the bounded unsigned EFI entry on builder,
+   verify its transfer hash, extract its bounded Authenticode content using
+   a throwaway key, verify its PE digest on the operator host, and sign
+   only that content locally with the operator's key. Verify the attached
+   signature and executable bytes against the originally downloaded entry.
+   Return only the signed entry and public certificate; verify both before
+   deriving the signed VHD. Record their SHA-256 values. The VHD stays on builder.
 4. Create the private image group and staging account. Give the builder only
    the temporary Blob role, upload the signed VHD as a Page Blob, download it
-   on the builder and match the full SHA-256 and size.
+   on the builder and match the full SHA-256 and size. Remove the temporary
+   Blob role and deallocate or delete the builder before Gallery publication.
 5. Create Gallery and image definition with their retained ARM templates.
-   Confirm the definition's exact ID, ownership and security feature. Save
+   Confirm the definition’s exact ID, ownership and security feature. Save
    the version `1.0.0` REST request body and SHA-256 in the owner-only run
    directory. Record the exact version ID and a submission checkpoint, then
    send one Compute REST `2025-12-03` PUT with `If-None-Match: *`.
@@ -129,9 +162,9 @@ Owner-only run records and request bodies remain under `.local/`.
    tags, source Blob and UEFI settings. A missing `securityProfile` requires
    the guest proof; an explicitly different certificate blocks the run.
    An uncertain PUT reply is never retried automatically.
-7. Remove the temporary Blob role and deallocate the builder by default.
-   `--delete-builder` removes a fresh builder group instead. Create one owned CVM
-   group, deploy the CVM from the exact version, and verify Azure reports
+7. By default the builder remains deallocated; `--delete-builder` removes a
+   fresh builder group instead. Create one owned CVM group, deploy the CVM
+   from the exact version, and verify Azure reports
    `ConfidentialVM`, `VMGuestStateOnly`, Secure Boot, vTPM and running power.
    Pin the guest SSH key against Azure serial output and parse its UEFI db
    for the exact DER certificate SHA-256. Confirm Secure Boot and TPM 2.0.

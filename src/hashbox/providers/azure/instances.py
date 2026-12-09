@@ -7,11 +7,12 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import time
 
 from hashbox.operation import state
-from hashbox.project.config import load_azure_profile
+from hashbox.project.config import AzureProfile, load_azure_profile
 from hashbox.source.attestor import advise as advise_attestor
 from .admission import _account_preflight, _retail_vm_hourly
 from .arm_templates import verify as verify_arm_templates
@@ -176,6 +177,8 @@ def create_instance(root: Path, run_id: str, name: str | None = None) -> str:
         verify_arm_templates(root)
         record = state.load(root, run_id)
         _require(record["phase"] == "complete", "run must be complete before adding an instance")
+        _require(not record.get("pending_instance_name"),
+                 "resume or remove the pending additional instance first")
         _require(record["artifacts"].get("attestor_service_source_sha256"),
                  "saved Gallery image predates the managed Attestor service; start a fresh run")
         guest = (record.get("cvm_guest_readback") or {}).get("observation") or {}
@@ -205,6 +208,7 @@ def create_instance(root: Path, run_id: str, name: str | None = None) -> str:
         record["instances"] = known
         record["instances"][name] = {"name": name, "status": "reserved",
                                      "deployment_label": deployment_label, "created_at": state.utc_now()}
+        record["pending_instance_name"] = name
         state.save(root, record)
         _log(f"Instance: {name}; group: {record['groups']['cvm']['name']}; "
              f"Gallery: {record['resources']['gallery_version_id']}")
@@ -226,6 +230,52 @@ def create_instance(root: Path, run_id: str, name: str | None = None) -> str:
             raise
 
 
+def resume_reserved_instance(root: Path, profile: AzureProfile, azure: AzureCLI,
+                             record: dict) -> str:
+    """Continue the one saved additional VM reservation before its Azure write."""
+    _require(record["phase"] == "complete", "additional VM reservation is not pre-submission")
+    pending = record.get("pending_instance_name")
+    if pending is None:
+        reserved = [name for name, item in _known(record).items()
+                    if item.get("status") in {"reserved", "deployment-submitted", "failed"} and
+                    name != record["resources"].get("cvm_name")]
+        _require(len(reserved) == 1, "additional VM reservation is missing or ambiguous")
+        pending = reserved[0]
+    instance = _known(record).get(pending) or {}
+    label = instance.get("deployment_label", "")
+    _require(instance.get("status") in {"reserved", "deployment-submitted", "failed"} and
+             isinstance(label, str) and len(label) == 12 and label.startswith("cvm-") and
+             all(character in "0123456789abcdef" for character in label[4:]),
+             "saved additional VM reservation is invalid")
+    _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
+             profile.cvm_size == record["resources"].get("cvm_size"),
+             "additional VM profile differs from saved run")
+    _account_preflight(azure, profile, builder_required=False)
+    _group_readback(azure, record, "image")
+    _group_readback(azure, record, "cvm")
+    assert_owned_cvm_group(azure, record)
+    _gallery_admission(root, azure, record)
+    hourly = _retail_vm_hourly(profile, profile.cvm_size)
+    inventory = _inventory(azure, record["groups"]["cvm"]["name"])
+    _require(not any(resource_id.casefold() in inventory
+                     for resource_id in _expected_ids(record, pending).values()),
+             "reserved additional VM already has resources; inspect status")
+    record["pending_instance_name"] = pending
+    state.save(root, record)
+    _log(f"Resuming reserved instance {pending}; compute retail ${hourly:.3f}/h while running.")
+    try:
+        _deploy_cvm(root, profile, azure, record, vm_name=pending, deployment_label=label)
+        return record["run_id"]
+    except (Exception, KeyboardInterrupt) as error:
+        instance["status"] = "failed"
+        state.record_error(root, record, f"reserved instance {pending}: {type(error).__name__}: {error}")
+        try:
+            _deallocate_failed_cvm(root, azure, record, vm_name=pending)
+        except Exception as cleanup_error:
+            state.record_error(root, record, f"reserved instance {pending} deallocation: {cleanup_error}")
+        raise
+
+
 def delete_instance(root: Path, run_id: str, name: str) -> None:
     name = state.validate_instance_name(name)
     with state.locked(root, run_id):
@@ -245,9 +295,25 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
                 _log(f"Instance {name} is already absent with its cleaned-up group.")
                 return
             record["instances"][name]["status"] = "deleted-with-group"
+            if record.get("pending_instance_name") == name:
+                record.pop("pending_instance_name")
             state.save(root, record)
             return
         _group_readback(azure, record, "cvm")
+        label = known[name].get("deployment_label")
+        if isinstance(label, str) and record["phase"] == label + "-submitted":
+            _require(re.fullmatch(r"cvm-[0-9a-f]{8}", label) is not None,
+                     "submitted additional instance label is invalid")
+            request = state.run_path(root, run_id) / f"{label}.parameters.json"
+            _require(request.is_file() and not request.is_symlink(),
+                     "submitted instance deployment request is missing")
+            saved = json.loads(request.read_text(encoding="utf-8"))["parameters"]
+            deployment = azure.json("deployment", "group", "show", "--resource-group",
+                                    group, "--name", f"hbx-{label}-{run_id}", timeout=120)
+            properties = deployment.get("properties") or {}
+            _require(properties.get("parameters") == saved and
+                     properties.get("provisioningState") == "Succeeded",
+                     "submitted instance deployment is still uncertain; resume it before deletion")
         inventory = _inventory(azure, group)
         ids = _owned_resources(record, name, inventory, legacy=bool(known[name].get("legacy")))
         vm = inventory.get(ids["vm"].casefold())
@@ -279,6 +345,8 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
         _require(isinstance(remaining, list) and not any(vm.get("name") == name for vm in remaining),
                  "VM still appears after instance deletion")
         record["instances"][name]["status"] = "deleted"
+        if record.get("pending_instance_name") == name:
+            record.pop("pending_instance_name")
         recovering_add = record["phase"] != "complete" and not record["phase"].startswith("cleanup-")
         if recovering_add and azure.group_exists(record["groups"]["image"]["name"]):
             state.advance(root, record, "complete")
