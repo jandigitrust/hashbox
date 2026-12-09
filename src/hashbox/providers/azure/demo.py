@@ -46,12 +46,11 @@ PRE_GALLERY_RESUME_PHASES = RETIREMENT_PHASES | {"blob-verified", "gallery-submi
                                                   "definition-submitted"}
 PUBLISHED_RESUME_PHASES = {"gallery-version-put-submitted", "gallery-version-provisioned",
                            "gallery-api-checked"} | RETIREMENT_PHASES | CVM_RESUME_PHASES
+STARTUP_RESUME_PHASES = {"builder-reuse-start-submitted", "builder-created"}
 SIGNING_RESUME_PHASES = {"source-on-builder", "builder-install-resume-submitted",
                          "builder-ready", "resume-builder-wait", "base-vhd-built",
                          "unsigned-entry-prepare-submitted", "unsigned-entry-downloaded",
-                         "signed-entry-upload-submitted", "builder-reuse-start-submitted",
-                         "builder-created"}
-STARTUP_RESUME_PHASES = {"builder-reuse-start-submitted", "builder-created"}
+                         "signed-entry-upload-submitted"}
 
 
 def _limit_failed_run(root: Path, azure: AzureCLI, record: dict,
@@ -385,7 +384,8 @@ def _resume_locked(root: Path, run_id: str) -> str:
                  profile.cvm_size == record["resources"].get("cvm_size"),
                  "resume profile subscription or VM sizes differ from saved run")
         cert_sha, cert_der = certificate_identity(
-            profile, root, require_private_key=previous_phase in SIGNING_RESUME_PHASES)
+            profile, root,
+            require_private_key=previous_phase in STARTUP_RESUME_PHASES | SIGNING_RESUME_PHASES)
         _require(cert_sha == record["resources"]["secure_boot_certificate_sha256"],
                  "resume Secure Boot certificate differs from saved run")
         profile = replace(profile, location=record["location"])
