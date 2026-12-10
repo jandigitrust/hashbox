@@ -2,6 +2,11 @@
 
 The sample profile selects `Standard_D32s_v5` (32 vCPU, 128 GiB RAM) and the
 builder module provisions a persistent 256 GiB Premium SSD OS disk (P15).
+The builder has no attached data disk: `ReadWrite` enables host caching of the
+managed OS disk, while the Guix store remains on that persistent disk.
+The previous D8ds builder used the same 256 GiB OS disk. P15 is retained for
+the measured build throughput, rather than a need for 256 GiB of artifacts; a
+smaller P10 disk has not been benchmarked.
 This is a faster-build candidate, not a universal optimum. The VM size is a
 profile setting; region discovery and run admission check its availability and
 quota before resource creation.
