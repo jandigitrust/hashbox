@@ -54,7 +54,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/guix-daemon --build-users-group=guixbuild --substitute-urls=https://bordeaux.guix.gnu.org
+ExecStart=/usr/local/bin/guix-daemon --build-users-group=guixbuild --substitute-urls=https://bordeaux.guix.gnu.org --max-jobs=2 --cores=0
 Restart=on-failure
 RestartSec=5
 

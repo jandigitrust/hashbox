@@ -4,14 +4,61 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Sequence
 
+from hashbox.project.config import VM_SIZE
 from hashbox.project.root import repository_root
 from hashbox.providers.azure import demo
 from hashbox.providers.azure import measurements
 from hashbox.source import attestor
+
+
+SMALL_BUILDER = "Standard_D8ds_v5"
+FAST_BUILDER = "Standard_D32s_v5"
+
+
+def _builder_size_argument(value: str) -> str:
+    if VM_SIZE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("builder size must be an Azure Standard_* VM SKU")
+    return value
+
+
+def _build_time_estimate(size: str) -> str:
+    """Describe the cold Guix image stage, not the full Azure demo."""
+    if size == SMALL_BUILDER:
+        return "about 40–70 min (rough extrapolation; no cold D8 measurement)"
+    if size == FAST_BUILDER:
+        return "about 25–30 min (one cold run measured 24 min 20 s)"
+    return "no measured estimate for this SKU"
+
+
+def _select_builder_size(requested: str | None) -> str:
+    """Choose a builder before any Azure effects, using the small size by default."""
+    selected = requested or os.environ.get("HASHBOX_DEMO_BUILDER_SIZE")
+    if selected is None:
+        print("Estimated cold Guix image build time (excludes VM setup and signing):")
+        print(f"  1. {SMALL_BUILDER}: {_build_time_estimate(SMALL_BUILDER)} [default]")
+        print(f"  2. {FAST_BUILDER}: {_build_time_estimate(FAST_BUILDER)}")
+        while True:
+            print("Builder size [1]: ", end="", flush=True)
+            answer = sys.stdin.readline()
+            if not answer:
+                raise ValueError("builder size selection ended; pass --builder-size to run without a prompt")
+            choice = answer.strip()
+            if choice in ("", "1"):
+                selected = SMALL_BUILDER
+                break
+            if choice == "2":
+                selected = FAST_BUILDER
+                break
+            print("Choose 1 or 2, or pass an Azure SKU with --builder-size.")
+    if VM_SIZE.fullmatch(selected) is None:
+        raise ValueError("builder size must be an Azure Standard_* VM SKU")
+    print(f"Builder: {selected}. Estimated cold Guix image build: {_build_time_estimate(selected)}.")
+    return selected
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -22,6 +69,8 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     regions = commands.add_parser("regions", help="find CVM quota across this subscription's Azure regions")
     regions.add_argument("--profile", required=True, help="NAME from .local/profiles/NAME.toml")
+    regions.add_argument("--builder-size", type=_builder_size_argument,
+                         help="Azure builder SKU for this quota scan; default: profile size")
     regions.add_argument("--json", action="store_true", help="include every scanned region as JSON")
     list_command = commands.add_parser("list", help="count CVMs in locally recorded HashBox groups")
     list_command.add_argument("--json", action="store_true")
@@ -30,6 +79,8 @@ def _parser() -> argparse.ArgumentParser:
         description="Requires .local/profiles/NAME.toml and Azure CLI access to its subscription.",
     )
     run.add_argument("--profile", required=True, help="NAME from .local/profiles/NAME.toml")
+    run.add_argument("--builder-size", type=_builder_size_argument,
+                     help="Azure builder SKU; when omitted, ask for confirmation with D8ds_v5 as default")
     run.add_argument("--region", help="use a region reported ready by 'hashbox regions'; overrides profile location")
     run.add_argument("--group", help="CVM resource group name; default: hbx-demo-RUN_ID-cvm-rg")
     run.add_argument("--name", help="first instance name; default: hbx-demo-RUN_ID_PREFIX")
@@ -93,7 +144,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
     try:
         root = repository_root(project_root or Path.cwd())
         if args.command == "regions":
-            report = demo.regions(root, args.profile)
+            report = demo.regions(root, args.profile, args.builder_size)
             if args.json:
                 print(json.dumps(report, indent=2, sort_keys=True))
             else:
@@ -129,8 +180,10 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                 if report["unreachable_run_count"]:
                     print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
         elif args.command == "run":
+            builder_size = _select_builder_size(args.builder_size)
             demo.run(root, args.profile, args.region, args.group, args.name,
-                     args.delete_builder, args.fresh_builder, args.builder_group)
+                     args.delete_builder, args.fresh_builder, args.builder_group,
+                     builder_size=builder_size)
         elif args.command == "resume":
             demo.resume(root, args.run_id)
         elif args.command == "status":

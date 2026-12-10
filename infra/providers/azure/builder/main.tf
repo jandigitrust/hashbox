@@ -88,7 +88,7 @@ resource "azurerm_linux_virtual_machine" "builder" {
   network_interface_ids           = [azurerm_network_interface.builder.id]
   provision_vm_agent              = true
   custom_data                     = base64encode(file("${path.module}/cloud-init.yaml"))
-  tags                            = merge(local.tags, { hashbox_builder_claim = var.run_id })
+  tags                            = merge(local.tags, { hashbox_builder_claim = var.builder_claim_value })
 
   identity {
     type = "SystemAssigned"
@@ -109,7 +109,8 @@ resource "azurerm_linux_virtual_machine" "builder" {
   os_disk {
     caching              = "ReadWrite"
     storage_account_type = "Premium_LRS"
-    disk_size_gb         = 256
+    # P15 keeps the Guix store persistent across builder deallocation and reuse.
+    disk_size_gb = 256
   }
 
   boot_diagnostics {}

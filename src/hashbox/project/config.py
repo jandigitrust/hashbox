@@ -76,7 +76,8 @@ def _string(value: object, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
-def load_azure_profile(name: str, root: Path | None = None) -> AzureProfile:
+def load_azure_profile(name: str, root: Path | None = None, *,
+                       builder_size_override: str | None = None) -> AzureProfile:
     _string(name, PROFILE_NAME, "profile name")
     project = repository_root(root or Path(__file__).resolve().parents[3])
     configured = os.environ.get("HASHBOX_DEMO_PROFILE_FILE")
@@ -90,8 +91,9 @@ def load_azure_profile(name: str, root: Path | None = None) -> AzureProfile:
         build = data["build"]
         deployment = data["deployment"]
         access = data["access"]
-        builder_size = _string(os.environ.get("HASHBOX_DEMO_BUILDER_SIZE", build["vm_size"]),
-                               VM_SIZE, "builder size")
+        selected_size = (builder_size_override if builder_size_override is not None
+                         else os.environ.get("HASHBOX_DEMO_BUILDER_SIZE", build["vm_size"]))
+        builder_size = _string(selected_size, VM_SIZE, "builder size")
         cvm_size = _string(deployment["vm_size"], VM_SIZE, "CVM size")
         image_version = build["source_image_version"]
         if image_version != "auto":

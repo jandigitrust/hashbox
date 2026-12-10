@@ -18,6 +18,7 @@ exec sudo /usr/bin/docker "$@"
 WRAPPER
 chmod 700 "$wrapper_dir/docker"
 cd "$project_dir"
+started=$(date +%s)
 PATH="$wrapper_dir:$PATH" PYTHONPATH="$project_dir/src" python3 - <<'PYCODE'
 from pathlib import Path
 from hashbox.source.attestor import build_for_image
@@ -27,3 +28,4 @@ print('Attestor commit:', identity['commit'])
 print('Attestor OCI manifest:', identity['manifest_digest'])
 print('Attestor OCI archive SHA-256:', identity['archive_sha256'])
 PYCODE
+printf "HashBox stage attestor-oci: %s seconds\n" "$(( $(date +%s) - started ))" >&2

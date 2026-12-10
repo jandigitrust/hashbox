@@ -20,7 +20,9 @@ raw_image=$("$project_dir/toolchain/release/build-raw.sh")
   echo "error: Guix did not return a raw image file" >&2
   exit 1
 }
+convert_started=$(date +%s)
 "$project_dir/toolchain/disk/raw-to-vhd.sh" "$raw_image" "$artifact"
+printf "HashBox stage raw-to-vhd: %s seconds\n" "$(( $(date +%s) - convert_started ))" >&2
 python3 -I -B "$project_dir/toolchain/disk/vhd.py" check "$artifact"
 python3 -I -B - "$artifact" "$checksum" <<'PYCODE'
 import hashlib

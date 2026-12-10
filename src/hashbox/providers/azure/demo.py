@@ -149,23 +149,25 @@ def _finish_new_build(root: Path, profile: Any, azure: AzureCLI, record: dict,
     return run_id
 
 
-def regions(root: Path, profile_name: str) -> dict:
+def regions(root: Path, profile_name: str, builder_size: str | None = None) -> dict:
     """Read CVM SKU availability and remaining quota across this subscription's regions."""
-    profile = load_azure_profile(profile_name, root)
+    profile = load_azure_profile(profile_name, root, builder_size_override=builder_size)
     return available_regions(AzureCLI(profile.subscription_id), profile)
 
 
 def run(root: Path, profile_name: str, region: str | None = None,
         group: str | None = None, name: str | None = None,
         delete_builder: bool = False, fresh_builder: bool = False,
-        builder_group: str | None = None) -> str:
+        builder_group: str | None = None, *, builder_size: str | None = None) -> str:
     with state.builder_pool_locked(root):
-        return _run_locked(root, profile_name, region, group, name, delete_builder, fresh_builder, builder_group)
+        return _run_locked(root, profile_name, region, group, name, delete_builder,
+                           fresh_builder, builder_group, builder_size)
 
 
 def _run_locked(root: Path, profile_name: str, region: str | None,
                 group: str | None, name: str | None,
-                delete_builder: bool, fresh_builder: bool, builder_group: str | None = None) -> str:
+                delete_builder: bool, fresh_builder: bool, builder_group: str | None = None,
+                builder_size: str | None = None) -> str:
     """Run one fresh demo. Failed groups remain for explicit status/cleanup."""
     os.umask(0o077)
     explicit_builder = builder_group is not None
@@ -175,7 +177,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
              "selected builder must be a HashBox builder group")
     verify_arm_templates(root)
     advise_attestor(root, operation="new image build")
-    profile = load_azure_profile(profile_name, root)
+    profile = load_azure_profile(profile_name, root, builder_size_override=builder_size)
     certificate_sha, _ = certificate_identity(profile, root)
     if region is not None:
         _require(re.fullmatch(r"[a-z0-9-]+", region) is not None, "invalid Azure region")
@@ -220,6 +222,7 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
     record["resources"]["builder_image_version"] = profile.builder_image_version
     record["resources"]["secure_boot_certificate_sha256"] = certificate_sha
     record["resources"]["builder_size"] = profile.builder_size
+    record["resources"]["builder_size_override"] = builder_size is not None
     record["resources"]["builder_ssh_public_key_sha256"] = key_sha
     record["resources"]["builder_ssh_source_cidr"] = (
         origin["resources"].get("builder_ssh_source_cidr", profile.ssh_source_cidr)
@@ -261,6 +264,14 @@ def _run_locked(root: Path, profile_name: str, region: str | None,
             raise
 
 
+def _profile_for_saved_run(root: Path, record: dict) -> Any:
+    """Restore the explicit builder selection saved before a run's Azure effects."""
+    resources = record["resources"]
+    override = (resources["builder_size"]
+                if resources.get("builder_size_override") is True else None)
+    return load_azure_profile(record["profile"], root, builder_size_override=override)
+
+
 def resume(root: Path, run_id: str) -> str:
     with state.builder_pool_locked(root):
         with state.locked(root, run_id):
@@ -270,7 +281,7 @@ def resume(root: Path, run_id: str) -> str:
 def _resume_initial(root: Path, record: dict) -> str:
     """Recapture an interrupted local archive before any Azure write."""
     run_id = record["run_id"]
-    profile = load_azure_profile(record["profile"], root)
+    profile = _profile_for_saved_run(root, record)
     resources = record["resources"]
     _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
              profile.builder_size == resources.get("builder_size") and
@@ -406,7 +417,7 @@ def _resume_locked(root: Path, run_id: str) -> str:
             service_sha = hashlib.sha256(service.read()).hexdigest()
         saved_service = record["artifacts"].get("attestor_service_source_sha256")
         _require(saved_service in (None, service_sha), "saved managed service digest differs")
-        profile = load_azure_profile(record["profile"], root)
+        profile = _profile_for_saved_run(root, record)
         _require(profile.subscription_id.casefold() == record["subscription_id"].casefold() and
                  profile.builder_size == record["resources"].get("builder_size") and
                  profile.cvm_size == record["resources"].get("cvm_size"),
