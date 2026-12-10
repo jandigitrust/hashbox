@@ -153,6 +153,7 @@ def _tofu(root: Path, arguments: list[str], environment: dict[str, str], *, time
 
 
 def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
+    builder_claim.prepare_fresh_claim(root, record)
     directory = state.run_path(root, record["run_id"])
     tfstate = directory / "builder.tfstate"
     environment = os.environ.copy()
@@ -219,7 +220,10 @@ def _recover_builder_apply(root: Path, profile: AzureProfile, azure: AzureCLI,
              "OpenTofu builder public IP readback differs")
     record["groups"]["builder"]["observed"] = True
     record["resources"].update(builder_vm_name=vm, builder_public_ip=ip, builder_principal_id=principal)
-    builder_claim.claim(root, AzureCLI(profile.subscription_id), record, require_deallocated=False)
+    # The creation-time claim is already held, so claim() does not check
+    # direct RBAC grants on this path. Check the verified principal first.
+    builder_claim.no_assignments(azure, principal)
+    builder_claim.claim(root, azure, record, require_deallocated=False)
     state.advance(root, record, "builder-created")
 
 

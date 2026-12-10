@@ -247,8 +247,15 @@ protocol version on all controllers; stop older controllers before upgrading.
 Azure administrators remain authoritative over VM metadata.
 An unconfirmed claim or release PATCH is not replayed; resume and cleanup stop
 until Azure readback confirms the original result or the operator reconciles it.
-Older run state with a run-ID-only claim cannot be adopted while that claim is
-present; an unclaimed or released builder can receive a new token.
+A pre-upgrade run stopped before builder creation can receive a new token
+when resumed. If it stopped after VM creation with a run-ID-only claim, this
+CLI refuses to adopt the VM. Stop older controllers, then use the original
+CLI and its saved state to finish or clean up that run. If that is unavailable,
+inspect the exact tagged builder group, VM identity and RBAC grants with the
+subscription administrator, deallocate and remove that group after preserving
+needed artifacts, then start a new run. Do not clear or replace the claim tag
+to bypass the ownership check. An unclaimed or released builder can receive
+a new token.
 The temporary Blob grant has an exact assignment ID saved before creation, so
 cleanup can revoke it even if Azure loses the create response.
 

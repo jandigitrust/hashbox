@@ -92,6 +92,78 @@ class BuilderReuseTests(unittest.TestCase):
                              builder_claim.claim_value(record))
             self.assertNotEqual(environment["TF_VAR_builder_claim_value"], record["run_id"])
 
+    def test_tokenless_prebuild_run_gets_persisted_claim_before_apply(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = state.create(root, subscription_id=self.profile.subscription_id,
+                                  location=self.profile.location, profile=self.profile.name)
+            record.pop("builder_claim_token")
+            record["phase"] = "source-captured"
+            state.save(root, record)
+            with patch.object(builder, "_tofu", return_value="") as tofu, \
+                    patch.object(builder, "_recover_builder_apply"), \
+                    patch.object(builder.state, "advance"):
+                builder._builder_apply(root, self.profile, record)
+            saved = state.load(root, record["run_id"])
+            self.assertEqual(len(saved["builder_claim_token"]), 32)
+            self.assertEqual(tofu.call_args_list[0].args[2]["TF_VAR_builder_claim_value"],
+                             builder_claim.claim_value(saved))
+
+    def test_tokenless_inflight_run_is_not_reclaimed_by_fresh_apply(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = state.create(root, subscription_id=self.profile.subscription_id,
+                                  location=self.profile.location, profile=self.profile.name)
+            record.pop("builder_claim_token")
+            record["phase"] = "builder-apply-submitted"
+            state.save(root, record)
+            with patch.object(builder, "_tofu") as tofu, \
+                    self.assertRaisesRegex(DemoError, "legacy builder may already exist"):
+                builder._builder_apply(root, self.profile, record)
+            tofu.assert_not_called()
+            self.assertNotIn("builder_claim_token", state.load(root, record["run_id"]))
+
+    def test_fresh_builder_recovery_rejects_direct_identity_grants(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = state.create(root, subscription_id=self.profile.subscription_id,
+                                  location=self.profile.location, profile=self.profile.name)
+            record["phase"] = "builder-apply-submitted"
+            record["resources"].update(builder_size=self.profile.builder_size,
+                                       builder_image_version="24.04.202601010")
+            state.save(root, record)
+            name = builder_claim.vm_name(record)
+            principal = "00000000-0000-0000-0000-000000000002"
+            group = record["groups"]["builder"]
+            vm = {"id": group["id"] + "/providers/Microsoft.Compute/virtualMachines/" + name,
+                  "tags": {"hashbox_demo_run": record["run_id"],
+                           "hashbox_demo_role": "builder",
+                           builder_claim.TAG: builder_claim.claim_value(record)},
+                  "hardwareProfile": {"vmSize": self.profile.builder_size},
+                  "identity": {"type": "SystemAssigned", "principalId": principal}}
+            pip = {"id": group["id"] + "/providers/Microsoft.Network/publicIPAddresses/" + name + "-pip",
+                   "ipAddress": "192.0.2.10",
+                   "tags": {"hashbox_demo_run": record["run_id"],
+                            "hashbox_demo_role": "builder"}}
+            def azure_read(*args, **_kwargs):
+                if args[:2] == ("vm", "show"):
+                    return vm
+                if args[:2] == ("network", "public-ip"):
+                    return pip
+                if args[:3] == ("role", "assignment", "list"):
+                    return [{"id": "existing-direct-grant"}]
+                raise AssertionError(f"unexpected Azure read: {args[:3]}")
+            azure = MagicMock()
+            azure.json.side_effect = azure_read
+            outputs = [group["name"], "192.0.2.10", name, principal]
+            (state.run_path(root, record["run_id"]) / "builder.tfstate").write_text("{}")
+            with patch.object(builder, "_tofu", side_effect=outputs), \
+                    patch.object(builder, "_group_readback"), \
+                    patch.object(builder_claim, "claim") as claim, \
+                    self.assertRaisesRegex(DemoError, "role assignments"):
+                builder._recover_builder_apply(root, self.profile, azure, record)
+            claim.assert_not_called()
+
     def test_existing_group_is_admitted_without_creating_historical_run_state(self):
         candidate, reusable = self.resolve()
         self.assertTrue(reusable)

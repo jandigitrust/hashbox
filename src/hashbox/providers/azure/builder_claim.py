@@ -29,6 +29,21 @@ def claim_value(record: dict) -> str:
     return record["run_id"] + ":" + token
 
 
+def prepare_fresh_claim(root: Path, record: dict) -> None:
+    """Persist a token before applying a fresh builder for an older saved run."""
+    if record.get("builder_claim_token") is not None:
+        claim_value(record)
+        return
+    _require(record["phase"] == "source-captured" and
+             record.get("builder_claim") in {None, "unclaimed"} and
+             not record.get("builder_claim_patch") and
+             not record["groups"]["builder"].get("observed") and
+             not record["resources"].get("builder_vm_name"),
+             "legacy builder may already exist; reconcile it before resume")
+    record["builder_claim_token"] = secrets.token_hex(16)
+    state.save(root, record)
+
+
 def vm_name(record: dict) -> str:
     owner = record.get("builder_owner_run_id", record["run_id"])
     return record["resources"].get("builder_vm_name") or "hashbox-builder-" + hashlib.sha256(owner.encode()).hexdigest()[:10]
