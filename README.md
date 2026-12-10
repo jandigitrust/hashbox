@@ -163,7 +163,7 @@ Edit `.local/profiles/dev.toml`:
 | --- | --- |
 | `subscription_id` | The UUID checked with `az account show --subscription`; this is the subscription the demo uses. |
 | `location` | Default Azure region if `run --region` is omitted. |
-| `build.vm_size` | An available Ubuntu builder VM size; the example uses `Standard_D32s_v5` for the [builder sizing baseline](docs/builder-sizing.md). |
+| `build.vm_size` | An available Ubuntu builder VM size for `regions` and direct API calls; the example uses the small `Standard_D8ds_v5`. `run` prompts for a size or takes `--builder-size`. |
 | `build.source_image_version` | `auto` resolves and records an exact Ubuntu 24.04 image version before creation; an explicit version also works. |
 | `deployment.vm_size` | A Confidential VM size available in the region. |
 | `access.ssh_public_key` | Path to the `.pub` file; the matching owner-only private key must be beside it without `.pub`. |
@@ -195,9 +195,11 @@ also want your manual Azure CLI commands to default to this subscription.
 for the exact CVM and builder sizes in the profile, CVM capability, SKU
 restrictions, and remaining regional, VM-family and VM-count quotas. The table
 shows why a region is blocked and marks candidates `ready`; `--json` includes every
-scanned region. If needed, set `HASHBOX_DEMO_BUILDER_SIZE` to another builder
-size for both the scan and the run. Choose a `ready` region for `run --region`;
-the run repeats the check before creating anything in Azure.
+scanned region. Use `regions --builder-size Standard_D32s_v5` when planning
+to select the faster builder on `run`; otherwise the scan uses the profile
+size. `HASHBOX_DEMO_BUILDER_SIZE` also selects a size for both commands
+unless a CLI flag is provided. Choose a `ready` region for `run --region`;
+the run repeats the check for its selected size before creating anything in Azure.
 
 `--region` overrides the profile's default for this run. The builder, staging
 Blob, Gallery and image version, and CVM all use the chosen region. The saved
@@ -216,7 +218,8 @@ select its group explicitly:
 ```
 
 The group must be a deallocated HashBox builder in the selected subscription
-and region, with the profile's VM size. HashBox checks Azure ownership tags,
+and region, with the size selected on `run`. Pass `--builder-size` for a
+non-default retained builder. HashBox checks Azure ownership tags,
 the canonical VM and public IP identities, administrator account, managed
 identity and exact Ubuntu source image before starting it. The current guest
 must accept the profile's SSH key; the host key is pinned through Azure and
@@ -279,6 +282,18 @@ RBAC checks.
 .venv/bin/hashbox attestor status RUN_ID
 .venv/bin/hashbox cleanup RUN_ID
 ```
+
+Without an explicit size, `run` lists the builder options and waits for
+confirmation; Enter selects the small `Standard_D8ds_v5`, and option 2
+selects `Standard_D32s_v5`. Use `--builder-size Standard_D32s_v5` to
+select it without a prompt. A run with closed standard input stops before
+creating Azure resources. The existing `HASHBOX_DEMO_BUILDER_SIZE`
+environment variable also selects a size without prompting; an explicit flag
+takes precedence. The selection is saved so
+`resume` uses the same size even if the profile has a different one.
+The displayed estimate covers only a cold Guix image build. D32s has one
+measured cold build; the D8ds range is an unmeasured extrapolation. Reusing
+a warm Guix store can be much faster. See the [sizing evidence](docs/builder-sizing.md).
 
 `run` proposes `hbx-demo-RUN_ID-cvm-rg` for the CVM group and
 `hbx-demo-RUN_ID_PREFIX` for the first instance. Set `--group NAME` and

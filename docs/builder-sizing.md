@@ -1,15 +1,17 @@
 # Azure builder sizing baseline
 
-The sample profile selects `Standard_D32s_v5` (32 vCPU, 128 GiB RAM) and the
-builder module provisions a persistent 256 GiB Premium SSD OS disk (P15).
+The sample profile and CLI prompt default to `Standard_D8ds_v5` (8 vCPU,
+32 GiB RAM); the faster option is `Standard_D32s_v5` (32 vCPU, 128 GiB RAM).
+The builder module provisions a persistent 256 GiB Premium SSD OS disk (P15).
 The builder has no attached data disk: `ReadWrite` enables host caching of the
 managed OS disk, while the Guix store remains on that persistent disk.
 The previous D8ds builder used the same 256 GiB OS disk. P15 is retained for
 the measured build throughput, rather than a need for 256 GiB of artifacts; a
 smaller P10 disk has not been benchmarked.
-This is a faster-build candidate, not a universal optimum. The VM size is a
-profile setting; region discovery and run admission check its availability and
-quota before resource creation.
+D32s is a faster-build candidate, not a universal optimum. The CLI selection
+overrides the profile size for that run; region discovery can take the same
+`--builder-size` option. Admission checks the selected size and quota before
+resource creation.
 
 | Stage | Work and concurrency | Sizing implication |
 | --- | --- | --- |
@@ -57,6 +59,13 @@ job began at 19:37:27 UTC and staging preparation began at 19:44:46 UTC,
 so the **warm image job took at most 7 min 19 s**; its exact finish time
 was not recorded. The complete demo run took 23 min 55 s. This warm
 D8 result cannot be compared directly with the cold D32 result.
+
+The CLI gives a **rough 40–70 min** cold Guix image estimate for D8ds by
+extrapolating from the D32 cold run and expected CPU scaling; no cold D8
+run measured this duration. Its D32s estimate is **25–30 min**, based on
+one measured 24 min 20 s run. These numbers exclude builder provisioning,
+Attestor OCI, signing, Blob transfer, Gallery publication and CVM startup.
+Warm Guix store reuse can make the image stage much shorter.
 
 For any further size change, compare cold and warm runs with the same
 source revision in the same region. Record the three stage durations,

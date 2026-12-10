@@ -5,7 +5,7 @@ subscription_id = "REPLACE_WITH_SUBSCRIPTION_UUID"
 location = "westeurope"
 
 [build]
-vm_size = "Standard_D32s_v5"
+vm_size = "Standard_D8ds_v5"
 source_image_version = "auto"
 
 [deployment]

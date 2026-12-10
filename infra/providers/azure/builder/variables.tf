@@ -72,7 +72,7 @@ variable "ssh_source_cidr" {
 variable "vm_size" {
   type        = string
   description = "x86_64 Azure VM size for the builder."
-  default     = "Standard_D32s_v5"
+  default     = "Standard_D8ds_v5"
 
   validation {
     condition     = can(regex("^Standard_[A-Za-z0-9_]+$", var.vm_size))
