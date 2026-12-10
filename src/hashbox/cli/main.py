@@ -64,7 +64,7 @@ def _select_builder_size(requested: str | None) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hashbox", description="Build and manage Secure Boot Azure CVM instances",
-        epilog="Setup: ./bin/setup-venv, then configure examples/dev.toml. See README.md.",
+        epilog="Install: pipx install --editable .; prepare local files with ./bin/init-demo. See README.md.",
     )
     commands = parser.add_subparsers(dest="command")
     regions = commands.add_parser("regions", help="find CVM quota across this subscription's Azure regions")

@@ -12,5 +12,7 @@ The image definition's `TrustedLaunchAndConfidentialVmSupported` feature is
 the documented setting for custom UEFI DB settings on a CVM-capable image.
 A missing UEFI profile in Gallery GET is inconclusive and requires guest
 verification; an explicitly different certificate fails. The demo does not
-create a Trusted Launch VM. The root `ARM_TEMPLATE_LOCK.json` tracks current
-template hashes, and `ARM_TEMPLATE_CHANGELOG.md` records template changes.
+create a Trusted Launch VM. The root
+[ARM template lock](../../../../ARM_TEMPLATE_LOCK.json) tracks current template
+hashes, and the [change log](../../../../ARM_TEMPLATE_CHANGELOG.md) records
+template changes.

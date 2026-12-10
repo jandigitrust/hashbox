@@ -1,0 +1,88 @@
+#!/bin/sh
+# Prepare the local demo profile, SSH key and Secure Boot identity.
+set -eu
+umask 077
+
+: "${HOME:?HOME must be set}"
+project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+home_dir=$(CDPATH= cd -- "$HOME" && pwd -P)
+profile_dir="$project_dir/.local/profiles"
+profile="$profile_dir/dev.toml"
+ssh_dir="$HOME/.ssh"
+ssh_key="$ssh_dir/hashbox-demo"
+config_dir="$HOME/.config/hashbox"
+sign_dir="$config_dir/secure-boot"
+sign_key="$sign_dir/db.key"
+sign_cert="$sign_dir/db.pem"
+
+fail() {
+    printf 'error: %s\n' "$1" >&2
+    exit 1
+}
+
+case "$home_dir/" in
+    "$project_dir/"*) fail "HOME must be outside the HashBox checkout" ;;
+esac
+
+for command in ssh-keygen openssl; do
+    command -v "$command" >/dev/null 2>&1 || fail "install $command before initializing the demo"
+done
+
+for path in "$ssh_dir" "$HOME/.config" "$config_dir" "$sign_dir" \
+            "$project_dir/.local" "$profile_dir" \
+            "$ssh_key" "$ssh_key.pub" "$sign_key" "$sign_cert" "$profile"; do
+    [ ! -L "$path" ] || fail "refusing a symbolic link: $path"
+done
+
+if [ -e "$ssh_key" ] || [ -e "$ssh_key.pub" ]; then
+    [ -f "$ssh_key" ] && [ -f "$ssh_key.pub" ] ||
+        fail "SSH key pair is incomplete; inspect $ssh_key and $ssh_key.pub"
+fi
+if [ -e "$sign_key" ] || [ -e "$sign_cert" ]; then
+    [ -f "$sign_key" ] && [ -f "$sign_cert" ] ||
+        fail "Secure Boot identity is incomplete; inspect $sign_dir"
+fi
+if [ -e "$profile" ]; then
+    [ -f "$profile" ] || fail "profile is not a regular file: $profile"
+fi
+
+mkdir -p "$ssh_dir" "$sign_dir" "$profile_dir"
+chmod 700 "$ssh_dir" "$config_dir" "$sign_dir" "$project_dir/.local" "$profile_dir"
+
+if [ -e "$ssh_key" ] && [ -e "$ssh_key.pub" ]; then
+    [ -f "$ssh_key" ] && [ -f "$ssh_key.pub" ] ||
+        fail "SSH key pair contains a non-file; inspect $ssh_key"
+    printf 'Using existing SSH key pair: %s\n' "$ssh_key"
+elif [ -e "$ssh_key" ] || [ -e "$ssh_key.pub" ]; then
+    fail "SSH key pair is incomplete; inspect $ssh_key and $ssh_key.pub"
+else
+    ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
+    printf 'Created SSH key pair: %s\n' "$ssh_key"
+fi
+chmod 600 "$ssh_key"
+
+if [ -e "$sign_key" ] && [ -e "$sign_cert" ]; then
+    [ -f "$sign_key" ] && [ -f "$sign_cert" ] ||
+        fail "Secure Boot identity contains a non-file; inspect $sign_dir"
+    printf 'Using existing Secure Boot identity: %s\n' "$sign_dir"
+elif [ -e "$sign_key" ] || [ -e "$sign_cert" ]; then
+    fail "Secure Boot identity is incomplete; inspect $sign_dir"
+else
+    openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
+        -keyout "$sign_key" -out "$sign_cert" \
+        -days 3650 -subj '/CN=HashBox Secure Boot'
+    printf 'Created Secure Boot identity: %s\n' "$sign_dir"
+fi
+chmod 600 "$sign_key"
+
+if [ -e "$profile" ]; then
+    [ -f "$profile" ] || fail "profile is not a regular file: $profile"
+    printf 'Using existing profile: %s\n' "$profile"
+else
+    cp "$project_dir/examples/dev.toml" "$profile"
+    printf 'Created profile: %s\n' "$profile"
+fi
+chmod 600 "$profile"
+
+printf 'Next: edit subscription_id and access.ssh_source in %s\n' "$profile"
+printf 'Then sign in with az login and run: hashbox regions --profile dev\n'

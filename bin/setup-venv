@@ -16,8 +16,9 @@ exec "$venv_bin/python" -I -B "$project_dir/src/hashbox/cli/bootstrap.py" "$@"
 WRAPPER
 chmod 755 "$project_dir/.venv/bin/hashbox"
 
-printf '\nCLI ready: %s/.venv/bin/hashbox --help\n' "$project_dir"
-printf 'Next: copy examples/dev.toml to .local/profiles/dev.toml and configure Azure.\n'
+printf '\nActivate this environment with: . %s/.venv/bin/activate\n' "$project_dir"
+printf 'Then use: hashbox --help\n'
+printf 'Prepare local files with: %s/bin/init-demo\n' "$project_dir"
 for tool in az tofu ssh scp ssh-keygen ssh-keyscan; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf 'Before an Azure run, install the missing host command: %s\n' "$tool"

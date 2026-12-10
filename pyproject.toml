@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "hashbox-demo"
 version = "0.1.0"
 description = "Checkout-based CLI for Secure Boot Azure CVM instances"
 readme = "README.md"
-license = {text = "GPL-2.0-or-later"}
+license = "GPL-2.0-or-later"
 requires-python = ">=3.11"
 dependencies = []
 
