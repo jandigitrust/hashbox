@@ -65,8 +65,8 @@ if [ -e "$profile" ]; then
     [ -f "$profile" ] || fail "profile is not a regular file: $profile"
 fi
 
-mkdir -p "$ssh_dir" "$sign_dir" "$profile_dir"
-chmod 700 "$ssh_dir" "$config_dir" "$sign_dir" "$project_dir/.local" "$profile_dir"
+mkdir -p "$ssh_dir" "$profile_dir"
+chmod 700 "$ssh_dir" "$config_dir" "$project_dir/.local" "$profile_dir"
 
 if [ -e "$ssh_key" ] && [ -e "$ssh_key.pub" ]; then
     [ -f "$ssh_key" ] && [ -f "$ssh_key.pub" ] ||
@@ -83,18 +83,31 @@ chmod 600 "$ssh_key"
 if [ -e "$sign_key" ] && [ -e "$sign_cert" ]; then
     [ -f "$sign_key" ] && [ -f "$sign_cert" ] ||
         fail "Secure Boot identity contains a non-file; inspect $sign_dir"
+    chmod 700 "$sign_dir"
     printf 'Using existing Secure Boot identity: %s\n' "$sign_dir"
 elif [ -e "$sign_key" ] || [ -e "$sign_cert" ]; then
     fail "Secure Boot identity is incomplete; inspect $sign_dir"
 else
-    sign_temp=$(mktemp -d "$sign_dir/.init-demo.XXXXXXXX")
+    if [ -e "$sign_dir" ]; then
+        [ -d "$sign_dir" ] || fail "Secure Boot path is not a directory: $sign_dir"
+        rmdir "$sign_dir" 2>/dev/null ||
+            fail "Secure Boot directory has other files; inspect $sign_dir"
+    fi
+    sign_temp=$(mktemp -d "$config_dir/.secure-boot.XXXXXXXX")
+    if [ "$(uname -s)" = Darwin ]; then
+        chmod -N "$sign_temp"
+    fi
+    chmod 700 "$sign_temp"
     openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
         -keyout "$sign_temp/db.key" -out "$sign_temp/db.pem" \
         -days 3650 -subj '/CN=HashBox Secure Boot'
+    if [ "$(uname -s)" = Darwin ]; then
+        chmod -N "$sign_temp/db.key" "$sign_temp/db.pem"
+    fi
     chmod 600 "$sign_temp/db.key"
-    ln "$sign_temp/db.key" "$sign_key" || fail "Secure Boot key appeared during setup: $sign_key"
-    ln "$sign_temp/db.pem" "$sign_cert" || fail "Secure Boot certificate appeared during setup: $sign_cert"
-    rm -rf "$sign_temp"
+    [ ! -e "$sign_dir" ] && [ ! -L "$sign_dir" ] ||
+        fail "Secure Boot directory appeared during setup: $sign_dir"
+    mv "$sign_temp" "$sign_dir"
     sign_temp=
     printf 'Created Secure Boot identity: %s\n' "$sign_dir"
 fi

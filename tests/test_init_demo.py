@@ -6,6 +6,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -111,6 +112,36 @@ class InitDemoTests(unittest.TestCase):
         retried = self.run_init()
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertEqual(profile.read_bytes(), (SOURCE / "examples/dev.toml").read_bytes())
+
+    def test_failed_signing_publish_leaves_no_incomplete_identity(self):
+        tools = Path(self.temporary.name) / "tools"
+        tools.mkdir()
+        move = tools / "mv"
+        move.write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+        move.chmod(0o700)
+        result = self.run_init(extra_env={"PATH": f"{tools}:{os.environ['PATH']}"})
+        self.assertNotEqual(result.returncode, 0)
+        sign_dir = self.home / ".config/hashbox/secure-boot"
+        self.assertFalse(sign_dir.exists())
+        self.assertFalse((self.home / ".config/hashbox/.init-demo.lock").exists())
+        retried = self.run_init()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertTrue((sign_dir / "db.key").is_file())
+        self.assertTrue((sign_dir / "db.pem").is_file())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL inheritance test")
+    def test_generated_signing_key_has_no_inherited_acl(self):
+        config_dir = self.home / ".config/hashbox"
+        config_dir.mkdir(parents=True)
+        subprocess.run(
+            ["chmod", "+a", "everyone allow read,file_inherit,directory_inherit", str(config_dir)],
+            check=True,
+        )
+        result = self.run_init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        key = config_dir / "secure-boot/db.key"
+        acl_listing = subprocess.check_output(["ls", "-le", str(key)], text=True)
+        self.assertEqual(len(acl_listing.splitlines()), 1, acl_listing)
 
     def test_overlapping_setups_cannot_generate_different_signing_pairs(self):
         initial = self.run_init()

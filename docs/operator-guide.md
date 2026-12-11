@@ -109,6 +109,10 @@ Only one `init-demo` can run for a home directory at a time. If profile copying
 fails, the final profile remains absent, so rerun the command. If a
 process is forcibly killed and the setup lock remains, verify that no setup
 is running before removing `~/.config/hashbox/.init-demo.lock`.
+The signing key and certificate are generated in a private directory and
+published together. On macOS the generated key is stripped of inherited ACLs
+before publication. An existing signing directory with unrelated files but no
+identity must be inspected before setup can continue.
 
 The Secure Boot key stays outside the checkout. Source files are uploaded
 to Azure; the archive filter rejects the configured key and common
