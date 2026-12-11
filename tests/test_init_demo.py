@@ -53,6 +53,10 @@ class InitDemoTests(unittest.TestCase):
             self.assertTrue(path.is_file(), path)
         for path in (paths[0], paths[2], paths[4]):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        derived_public = subprocess.check_output(
+            ["ssh-keygen", "-y", "-P", "", "-f", str(paths[0])], text=True,
+        )
+        self.assertEqual(derived_public.split()[:2], paths[1].read_text().split()[:2])
         before = {path: path.read_bytes() for path in paths}
         second = self.run_init()
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -97,6 +101,31 @@ class InitDemoTests(unittest.TestCase):
         self.assertIn("refusing a symbolic link", result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.home / ".ssh/hashbox-demo").exists())
+        self.assertFalse((self.home / ".config/hashbox/secure-boot/db.key").exists())
+        self.assertFalse((self.home / ".config/hashbox/secure-boot/db.pem").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL test")
+    def test_ssh_directory_with_inheritable_acl_is_rejected(self):
+        ssh_dir = self.home / ".ssh"
+        ssh_dir.mkdir()
+        subprocess.run(
+            ["chmod", "+a", "everyone allow read,file_inherit,directory_inherit", str(ssh_dir)],
+            check=True,
+        )
+        result = self.run_init()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SSH directory has an extended ACL", result.stderr)
+        self.assertFalse((ssh_dir / "hashbox-demo").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL test")
+    def test_existing_ssh_key_with_acl_is_rejected(self):
+        initial = self.run_init()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        key = self.home / ".ssh/hashbox-demo"
+        subprocess.run(["chmod", "+a", "everyone allow read", str(key)], check=True)
+        result = self.run_init()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SSH private key has an extended ACL", result.stderr)
 
     def test_failed_profile_copy_leaves_no_partial_profile(self):
         tools = Path(self.temporary.name) / "tools"

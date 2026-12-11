@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tomllib
 import uuid
 
@@ -76,6 +77,21 @@ def _string(value: object, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
+def _reject_ssh_key_acl(path: Path) -> None:
+    """macOS ACL grants can make an owner-only SSH key readable by others."""
+    if sys.platform != "darwin":
+        return
+    try:
+        result = subprocess.run(["/bin/ls", "-led", str(path)], capture_output=True,
+                                text=True, timeout=10, check=True)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ConfigError("SSH private key ACL could not be checked") from error
+    lines = result.stdout.splitlines()
+    if not lines or not lines[0].split() or lines[0].split()[0].endswith("+") or any(
+            re.match(r"\s*\d+:\s", line) for line in lines[1:]):
+        raise ConfigError("SSH private key has an extended ACL")
+
+
 def load_azure_profile(name: str, root: Path | None = None, *,
                        builder_size_override: str | None = None) -> AzureProfile:
     _string(name, PROFILE_NAME, "profile name")
@@ -119,6 +135,7 @@ def load_azure_profile(name: str, root: Path | None = None, *,
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
                 metadata.st_uid != os.getuid()):
             raise ConfigError("SSH private key is not owner-only")
+        _reject_ssh_key_acl(private)
         generated = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(private)],
             capture_output=True, text=True, timeout=10, check=True,

@@ -30,6 +30,15 @@ esac
 for command in ssh-keygen openssl; do
     command -v "$command" >/dev/null 2>&1 || fail "install $command before initializing the demo"
 done
+if [ "$(uname -s)" = Darwin ]; then
+    on_macos=true
+else
+    on_macos=false
+fi
+has_extended_acl() {
+    [ "$on_macos" = true ] || return 1
+    [ -n "$(LC_ALL=C /bin/ls -led "$1" | sed -n '/^[[:space:]]*[0-9][0-9]*:[[:space:]]/p')" ]
+}
 
 for path in "$ssh_dir" "$HOME/.config" "$config_dir" \
             "$project_dir/.local" "$profile_dir"; do
@@ -67,15 +76,24 @@ fi
 
 mkdir -p "$ssh_dir" "$profile_dir"
 chmod 700 "$ssh_dir" "$config_dir" "$project_dir/.local" "$profile_dir"
+if has_extended_acl "$ssh_dir"; then
+    fail "SSH directory has an extended ACL; inspect $ssh_dir"
+fi
 
 if [ -e "$ssh_key" ] && [ -e "$ssh_key.pub" ]; then
     [ -f "$ssh_key" ] && [ -f "$ssh_key.pub" ] ||
         fail "SSH key pair contains a non-file; inspect $ssh_key"
+    if has_extended_acl "$ssh_key"; then
+        fail "SSH private key has an extended ACL; inspect $ssh_key"
+    fi
     printf 'Using existing SSH key pair: %s\n' "$ssh_key"
 elif [ -e "$ssh_key" ] || [ -e "$ssh_key.pub" ]; then
     fail "SSH key pair is incomplete; inspect $ssh_key and $ssh_key.pub"
 else
     ssh-keygen -q -t ed25519 -N '' -f "$ssh_key"
+    if [ "$on_macos" = true ]; then
+        chmod -N "$ssh_key"
+    fi
     printf 'Created SSH key pair: %s\n' "$ssh_key"
 fi
 chmod 600 "$ssh_key"
@@ -94,14 +112,14 @@ else
             fail "Secure Boot directory has other files; inspect $sign_dir"
     fi
     sign_temp=$(mktemp -d "$config_dir/.secure-boot.XXXXXXXX")
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$on_macos" = true ]; then
         chmod -N "$sign_temp"
     fi
     chmod 700 "$sign_temp"
     openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
         -keyout "$sign_temp/db.key" -out "$sign_temp/db.pem" \
         -days 3650 -subj '/CN=HashBox Secure Boot'
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$on_macos" = true ]; then
         chmod -N "$sign_temp/db.key" "$sign_temp/db.pem"
     fi
     chmod 600 "$sign_temp/db.key"

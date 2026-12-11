@@ -103,7 +103,9 @@ inspect it. Existing key and profile files are left intact, with private-file
 modes set to `0600`; the CLI later checks ownership, key pairing and
 certificate validity. The private SSH key must be unencrypted because the
 CLI uses noninteractive SSH. On macOS, a signing key with extended ACL grants
-is rejected even after `chmod 600`; inspect it with `ls -le`.
+is rejected even after `chmod 600`; inspect it with `ls -le`. On macOS,
+`init-demo` rejects an SSH directory or private SSH key with an extended ACL,
+and the CLI rejects that private key even if its mode bits are `0600`.
 
 Only one `init-demo` can run for a home directory at a time. If profile copying
 fails, the final profile remains absent, so rerun the command. If a
