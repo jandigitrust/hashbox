@@ -127,6 +127,33 @@ class InitDemoTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SSH private key has an extended ACL", result.stderr)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL test")
+    def test_inherited_profile_directory_acl_is_rejected_before_keys(self):
+        profile_dir = self.root / ".local/profiles"
+        profile_dir.mkdir(parents=True)
+        subprocess.run(
+            ["chmod", "+a", "everyone allow read,file_inherit,directory_inherit",
+             str(profile_dir)], check=True,
+        )
+        result = self.run_init()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("profile directory has an extended ACL", result.stderr)
+        self.assertFalse((profile_dir / "dev.toml").exists())
+        self.assertFalse((self.home / ".ssh/hashbox-demo").exists())
+        self.assertFalse((self.home / ".config/hashbox/secure-boot/db.key").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL test")
+    def test_existing_profile_with_acl_is_rejected(self):
+        initial = self.run_init()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        profile = self.root / ".local/profiles/dev.toml"
+        original = profile.read_bytes()
+        subprocess.run(["chmod", "+a", "everyone allow read", str(profile)], check=True)
+        result = self.run_init()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("profile has an extended ACL", result.stderr)
+        self.assertEqual(profile.read_bytes(), original)
+
     def test_failed_profile_copy_leaves_no_partial_profile(self):
         tools = Path(self.temporary.name) / "tools"
         tools.mkdir()

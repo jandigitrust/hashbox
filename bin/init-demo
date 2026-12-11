@@ -72,10 +72,18 @@ if [ -e "$sign_key" ] || [ -e "$sign_cert" ]; then
 fi
 if [ -e "$profile" ]; then
     [ -f "$profile" ] || fail "profile is not a regular file: $profile"
+    if has_extended_acl "$profile"; then
+        fail "profile has an extended ACL; inspect $profile"
+    fi
 fi
 
 mkdir -p "$ssh_dir" "$profile_dir"
 chmod 700 "$ssh_dir" "$config_dir" "$project_dir/.local" "$profile_dir"
+for path in "$project_dir/.local" "$profile_dir"; do
+    if has_extended_acl "$path"; then
+        fail "profile directory has an extended ACL; inspect $path"
+    fi
+done
 if has_extended_acl "$ssh_dir"; then
     fail "SSH directory has an extended ACL; inspect $ssh_dir"
 fi
@@ -137,6 +145,9 @@ if [ -e "$profile" ]; then
 else
     profile_temp=$(mktemp "$profile_dir/.dev.toml.XXXXXXXX")
     cp "$project_dir/examples/dev.toml" "$profile_temp"
+    if [ "$on_macos" = true ]; then
+        chmod -N "$profile_temp"
+    fi
     chmod 600 "$profile_temp"
     ln "$profile_temp" "$profile" || fail "profile appeared during setup: $profile"
     rm -f "$profile_temp"

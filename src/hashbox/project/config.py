@@ -59,6 +59,7 @@ def _read_toml(path: Path) -> dict:
             or metadata.st_mode & 0o077
         ):
             raise ConfigError(f"unsafe configuration file: {path}")
+        _reject_extended_acl(path, "configuration file")
         payload = os.read(descriptor, MAX_CONFIG_BYTES + 1)
     finally:
         os.close(descriptor)
@@ -77,8 +78,8 @@ def _string(value: object, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
-def _reject_ssh_key_acl(path: Path) -> None:
-    """macOS ACL grants can make an owner-only SSH key readable by others."""
+def _reject_extended_acl(path: Path, label: str) -> None:
+    """macOS ACL grants can bypass owner-only mode bits on local secrets."""
     if sys.platform != "darwin":
         return
     try:
@@ -86,11 +87,11 @@ def _reject_ssh_key_acl(path: Path) -> None:
         result = subprocess.run(["/bin/ls", "-led", str(absolute)], capture_output=True,
                                 text=True, timeout=10, check=True)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        raise ConfigError("SSH private key ACL could not be checked") from error
+        raise ConfigError(f"{label} ACL could not be checked") from error
     lines = result.stdout.splitlines()
     if not lines or not lines[0].split() or lines[0].split()[0].endswith("+") or any(
             re.match(r"\s*\d+:\s", line) for line in lines[1:]):
-        raise ConfigError("SSH private key has an extended ACL")
+        raise ConfigError(f"{label} has an extended ACL")
 
 
 def load_azure_profile(name: str, root: Path | None = None, *,
@@ -136,7 +137,7 @@ def load_azure_profile(name: str, root: Path | None = None, *,
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
                 metadata.st_uid != os.getuid()):
             raise ConfigError("SSH private key is not owner-only")
-        _reject_ssh_key_acl(private)
+        _reject_extended_acl(private, "SSH private key")
         generated = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(private)],
             capture_output=True, text=True, timeout=10, check=True,

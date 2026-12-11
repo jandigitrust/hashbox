@@ -40,6 +40,10 @@ class ProfileACLTests(unittest.TestCase):
             profile.chmod(0o600)
             with patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True):
                 self.assertEqual(load_azure_profile("dev", root).ssh_private_key, key)
+                subprocess.run(["chmod", "+a", "everyone allow read", str(profile)], check=True)
+                with self.assertRaisesRegex(ConfigError, "configuration file has an extended ACL"):
+                    load_azure_profile("dev", root)
+                subprocess.run(["chmod", "-N", str(profile)], check=True)
                 subprocess.run(["chmod", "+a", "everyone allow read", str(key)], check=True)
                 with self.assertRaisesRegex(ConfigError, "SSH private key has an extended ACL"):
                     load_azure_profile("dev", root)
