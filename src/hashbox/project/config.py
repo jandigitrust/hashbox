@@ -82,7 +82,8 @@ def _reject_ssh_key_acl(path: Path) -> None:
     if sys.platform != "darwin":
         return
     try:
-        result = subprocess.run(["/bin/ls", "-led", str(path)], capture_output=True,
+        absolute = Path(os.path.abspath(path))
+        result = subprocess.run(["/bin/ls", "-led", str(absolute)], capture_output=True,
                                 text=True, timeout=10, check=True)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise ConfigError("SSH private key ACL could not be checked") from error
