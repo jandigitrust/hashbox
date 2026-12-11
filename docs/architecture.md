@@ -1,14 +1,15 @@
 # HashBox Preview architecture
 
-The checkout launcher `bin/hashbox` and virtual-environment launcher
-`.venv/bin/hashbox` enter the Python CLI in `src/hashbox/cli/`. The supported
-commands are read-only `regions` and `list`, `run`, bounded build, Azure publication and CVM `resume`,
-read-only `status` and `instance list`, `instance create/delete`, `group delete`
-and owned group `cleanup`. `attestor check/upgrade/build` manages the pinned
-source artifact; `attestor status` refreshes one guest's collector readback.
-`measurements export` repeats those checks and exports a challenge-bound,
-unappraised observation through pinned SSH. Its versioned exchange format and
-approval boundary are defined in [measurements](measurements.md).
+## Controller and module ownership
+
+The installed `hashbox` command and checkout launcher `bin/hashbox`
+enter the Python CLI in `src/hashbox/cli/`. It provides region discovery,
+runs, bounded resume, inventory, CVM instance and group lifecycle, and
+owned cleanup. `attestor check/upgrade/build` manages the pinned source
+artifact; `attestor status` refreshes one guest's collector readback.
+`measurements export` repeats the guest checks and exports a challenge-bound,
+unappraised observation through pinned SSH. Its versioned exchange format
+and approval boundary are defined in [measurements](measurements.md).
 
 The export file is consumed by Sanctio's `prepare` and `approve` commands.
 Sanctio submits the signed CoRIM to Tabula's Provisioning API; activation is a
@@ -26,7 +27,7 @@ and OpenTofu receive the explicit ID. Region discovery reads subscription
 locations, exact Compute SKUs and family, regional and VM-count quotas;
 `run --region` saves the
 operator's choice before builder, Gallery or CVM effects. Owner-only profiles
-and run records live in ignored `.local/`. See the [setup guide](../README.md)
+and run records live in ignored `.local/`. See the [operator guide](operator-guide.md)
 for prerequisites.
 
 | Module | Responsibility |
@@ -42,6 +43,8 @@ for prerequisites.
 | `src/hashbox/build/remote.py` | Pinned-host SSH transport shared by builder and guest. |
 | `src/hashbox/build/signing.py` | Operator-local Secure Boot key validation and EFI signing. |
 | `src/hashbox/source/attestor.py` | Exact Attestor source pin, upstream advisory, verified source fetch and OCI archive identity. |
+
+## Image construction and Gallery publication
 
 The builder receives a bounded, history-free source archive and builds a Guix
 Azure Gen2 VHD. The archive filter catches the configured key and common
@@ -67,19 +70,20 @@ publication path completed a live run with guest UEFI db verification.
 
 The temporary Blob role is removed after full Blob verification and before
 Gallery publication. A Gallery failure leaves the builder retired; recovery
-uses the verified Blob without starting it again. The builder is retained
-deallocated by default with its
-Guix store, disk and public IP. A later run
-may borrow it after matching the subscription, region, size, SSH key, exact
+uses the verified Blob without starting it again. The builder is retained deallocated by default with its Guix store,
+disk and public IP. A later run may borrow it after matching the subscription, region, size, SSH key, exact
 Azure IDs and ownership tags. It uses a separate workspace and records the
 original owner. A local pool lock serializes local runs. Conditional VM-tag
 claims coordinate current controllers across separate state directories; the
 cloud claim fences startup, SSH-rule changes, temporary Blob grants, retirement
 and owner cleanup. A claim is released after verified deallocation and RBAC
-cleanup, and is retained after an unresolved interruption. See the
-[reuse and recovery procedure](../README.md#find-and-choose-a-region).
+cleanup, and is retained after an unresolved interruption. See
+[retained builder reuse](builder-reuse.md) and [run recovery](recovery.md).
 `--fresh-builder` bypasses reuse; `--delete-builder` creates and removes a
 fresh builder.
+
+## CVM lifecycle and guest proof
+
 The first CVM is created in a tagged group from the exact Gallery version. The
 operator can choose this group's new name and the first VM name; both are saved
 in the run record. Later CVMs get proposed numbered names, their own network
@@ -98,6 +102,8 @@ digest and local readiness response, and records that boot's observation.
 `cleanup` removes only exact owned groups, never a borrowed builder. Owner
 cleanup refuses while a borrowing run is unfinished. Both refuse a CVM group containing
 unowned resources.
+
+## Managed collector and example workload
 
 The selected OCI hello source is in `services/oci-hello/`. Its existing
 `toolchain/oci/` scripts verify an OCI archive and launch static `crun` on

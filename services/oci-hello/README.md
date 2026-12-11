@@ -14,3 +14,6 @@ service only on guest loopback port 18080; access from the operator uses a
 pinned SSH tunnel, without an additional Azure network rule. Image digest,
 container identity, launch command and observed response belong in each
 owner-only run record. OCI launch is separate from the demo CLI.
+
+The [architecture guide](../../docs/architecture.md#managed-collector-and-example-workload)
+explains how this manual example relates to the managed Attestor service.

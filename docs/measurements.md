@@ -1,9 +1,11 @@
 # Export measurements and publish references in Tabula
 
+## Collect a private observation
+
 After a completed run, collect an observation from its running CVM:
 
 ```sh
-.venv/bin/hashbox measurements export RUN_ID --output /private/measurements.json
+hashbox measurements export RUN_ID --output /private/measurements.json
 # Select another instance from the same run with --name VM_NAME.
 ```
 

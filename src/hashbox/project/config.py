@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
+import errno
 import ipaddress
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tomllib
 import uuid
 
@@ -58,6 +61,7 @@ def _read_toml(path: Path) -> dict:
             or metadata.st_mode & 0o077
         ):
             raise ConfigError(f"unsafe configuration file: {path}")
+        _reject_extended_acl(descriptor, "configuration file")
         payload = os.read(descriptor, MAX_CONFIG_BYTES + 1)
     finally:
         os.close(descriptor)
@@ -74,6 +78,29 @@ def _string(value: object, pattern: re.Pattern[str], label: str) -> str:
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
         raise ConfigError(f"invalid {label}")
     return value
+
+
+def _reject_extended_acl(descriptor: int, label: str) -> None:
+    """Check the opened inode, not a pathname that may be replaced."""
+    if sys.platform != "darwin":
+        return
+    try:
+        system = ctypes.CDLL(None, use_errno=True)
+        get_acl = system.acl_get_fd
+        get_acl.argtypes = [ctypes.c_int]
+        get_acl.restype = ctypes.c_void_p
+        free_acl = system.acl_free
+        free_acl.argtypes = [ctypes.c_void_p]
+        free_acl.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        acl = get_acl(descriptor)
+        if acl:
+            free_acl(acl)
+            raise ConfigError(f"{label} has an extended ACL")
+        if ctypes.get_errno() != errno.ENOENT:
+            raise ConfigError(f"{label} ACL could not be checked")
+    except (AttributeError, OSError) as error:
+        raise ConfigError(f"{label} ACL could not be checked") from error
 
 
 def load_azure_profile(name: str, root: Path | None = None, *,
@@ -115,10 +142,18 @@ def load_azure_profile(name: str, root: Path | None = None, *,
         raise ConfigError("Azure profile requires an Ed25519 or RSA public-key file")
     private = Path(str(key_path)[:-4])
     try:
-        metadata = private.lstat()
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
-                metadata.st_uid != os.getuid()):
-            raise ConfigError("SSH private key is not owner-only")
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(private, flags)
+        try:
+            metadata = os.fstat(descriptor)
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077 or
+                    metadata.st_uid != os.getuid()):
+                raise ConfigError("SSH private key is not owner-only")
+            _reject_extended_acl(descriptor, "SSH private key")
+        finally:
+            os.close(descriptor)
         generated = subprocess.run(
             ["ssh-keygen", "-y", "-P", "", "-f", str(private)],
             capture_output=True, text=True, timeout=10, check=True,

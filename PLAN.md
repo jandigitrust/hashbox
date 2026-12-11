@@ -1,5 +1,10 @@
 # HashBox Preview: Minimal Secure Boot CVM Path
 
+This is the design and acceptance record for the minimal path. Use the
+[operator guide](docs/operator-guide.md) and `hashbox --help` for current
+commands and setup. Historical live results apply only to their named
+revisions.
+
 Status: an earlier managed Attestor image completed a live Azure build,
 Gallery publication, CVM boot and restart. The updated Attestor pin and guest
 configuration need a fresh image and guest boot/reboot proof. Earlier source
@@ -37,36 +42,23 @@ readback for each newly created CVM. Evidence appraisal is outside HashBox.
 
 Keep the pinned Guix image inputs, operator-local Secure Boot private key,
 private Blob byte readback, exact resource group ownership, cost display
-and explicit cleanup. Do not add a test suite, QEMU, guard, Trusted Launch
-probe or generic workflow engine. The CLI does not appraise evidence or claim
-attestation. The Gallery definition's
+and explicit cleanup. Keep local tests focused on changed behavior. The
+demo does not use QEMU, a Trusted Launch probe or a generic workflow
+engine. The CLI does not appraise evidence or claim attestation. The Gallery definition's
 `TrustedLaunchAndConfidentialVmSupported` metadata remains because Azure uses
 it for the custom UEFI DB and CVM-compatible image; there is no Trusted
 Launch VM in the journey.
 
-## Supported commands
+## CLI surface
 
-```text
-.venv/bin/hashbox regions --profile PROFILE
-.venv/bin/hashbox run --profile PROFILE --region REGION [--group NAME] [--name NAME]
-.venv/bin/hashbox list
-.venv/bin/hashbox instance list RUN_ID
-.venv/bin/hashbox instance create RUN_ID [--name NAME]
-.venv/bin/hashbox instance delete RUN_ID INSTANCE_NAME
-.venv/bin/hashbox group delete RUN_ID
-.venv/bin/hashbox resume RUN_ID
-.venv/bin/hashbox status RUN_ID
-.venv/bin/hashbox cleanup RUN_ID
-.venv/bin/hashbox attestor check
-.venv/bin/hashbox attestor upgrade
-.venv/bin/hashbox attestor status RUN_ID [--name INSTANCE_NAME]
-.venv/bin/hashbox measurements export RUN_ID --output FILE [--name INSTANCE_NAME]
-.venv/bin/hashbox attestor build [--fetch-only]
-```
-
-`bin/setup-venv` prepares the local CLI without a package download;
-`bin/hashbox` runs directly from the checkout. Both select the same project
-root and owner-only run state.
+The `hashbox` CLI provides region discovery, the builder-to-CVM run,
+read-only inventory and status, instance and group lifecycle, bounded
+resume and cleanup, Attestor source management and measurement export.
+Use the [operator guide](docs/operator-guide.md) and
+`hashbox --help` for current arguments and examples.
+`bin/init-demo` prepares the local profile and keys; pipx exposes
+the installed command. `bin/setup-venv` is the offline development
+alternative.
 
 The profile names one subscription, region, builder and CVM size, exact
 Ubuntu builder image version or an admitted resolution, SSH public-key file
