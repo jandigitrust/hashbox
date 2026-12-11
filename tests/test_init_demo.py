@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -27,10 +29,12 @@ class InitDemoTests(unittest.TestCase):
         shutil.copy2(SOURCE / "bin/init-demo", self.root / "bin/init-demo")
         shutil.copy2(SOURCE / "examples/dev.toml", self.root / "examples/dev.toml")
 
-    def run_init(self, home=None):
+    def run_init(self, home=None, extra_env=None):
+        env = {**os.environ, "HOME": str(home or self.home)}
+        env.update(extra_env or {})
         return subprocess.run(
             [str(self.root / "bin/init-demo")],
-            env={**os.environ, "HOME": str(home or self.home)},
+            env=env,
             cwd=self.root, capture_output=True, text=True, timeout=45,
         )
 
@@ -92,6 +96,71 @@ class InitDemoTests(unittest.TestCase):
         self.assertIn("refusing a symbolic link", result.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
         self.assertFalse((self.home / ".ssh/hashbox-demo").exists())
+
+    def test_failed_profile_copy_leaves_no_partial_profile(self):
+        tools = Path(self.temporary.name) / "tools"
+        tools.mkdir()
+        copy = tools / "cp"
+        copy.write_text("#!/bin/sh\nprintf 'partial\\n' > \"$2\"\nexit 17\n", encoding="utf-8")
+        copy.chmod(0o700)
+        result = self.run_init(extra_env={"PATH": f"{tools}:{os.environ['PATH']}"})
+        self.assertNotEqual(result.returncode, 0)
+        profile = self.root / ".local/profiles/dev.toml"
+        self.assertFalse(profile.exists())
+        self.assertFalse((self.home / ".config/hashbox/.init-demo.lock").exists())
+        retried = self.run_init()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(profile.read_bytes(), (SOURCE / "examples/dev.toml").read_bytes())
+
+    def test_overlapping_setups_cannot_generate_different_signing_pairs(self):
+        initial = self.run_init()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        sign_dir = self.home / ".config/hashbox/secure-boot"
+        (sign_dir / "db.key").unlink()
+        (sign_dir / "db.pem").unlink()
+
+        tools = Path(self.temporary.name) / "tools"
+        tools.mkdir()
+        started = Path(self.temporary.name) / "openssl-started"
+        release = Path(self.temporary.name) / "openssl-release"
+        openssl = tools / "openssl"
+        openssl.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = req ]; then\n"
+            f"    : > {shlex.quote(str(started))}\n"
+            f"    while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.1; done\n"
+            "fi\n"
+            f"exec {shlex.quote(shutil.which('openssl'))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        openssl.chmod(0o700)
+        env = {**os.environ, "HOME": str(self.home), "PATH": f"{tools}:{os.environ['PATH']}"}
+        first = subprocess.Popen(
+            [str(self.root / "bin/init-demo")], cwd=self.root, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "first setup did not reach signing")
+            second = self.run_init(extra_env={"PATH": env["PATH"]})
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("another init-demo may be running", second.stderr)
+        finally:
+            release.touch()
+            output, errors = first.communicate(timeout=45)
+        self.assertEqual(first.returncode, 0, output + errors)
+        key_public = subprocess.check_output(
+            [shutil.which("openssl"), "pkey", "-in", str(sign_dir / "db.key"), "-pubout"],
+            text=True,
+        )
+        cert_public = subprocess.check_output(
+            [shutil.which("openssl"), "x509", "-in", str(sign_dir / "db.pem"), "-pubkey", "-noout"],
+            text=True,
+        )
+        self.assertEqual(key_public, cert_public)
+        self.assertFalse((self.home / ".config/hashbox/.init-demo.lock").exists())
 
 
 if __name__ == "__main__":

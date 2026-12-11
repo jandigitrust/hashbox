@@ -14,6 +14,9 @@ config_dir="$HOME/.config/hashbox"
 sign_dir="$config_dir/secure-boot"
 sign_key="$sign_dir/db.key"
 sign_cert="$sign_dir/db.pem"
+lock_dir="$config_dir/.init-demo.lock"
+sign_temp=
+profile_temp=
 
 fail() {
     printf 'error: %s\n' "$1" >&2
@@ -27,6 +30,22 @@ esac
 for command in ssh-keygen openssl; do
     command -v "$command" >/dev/null 2>&1 || fail "install $command before initializing the demo"
 done
+
+for path in "$ssh_dir" "$HOME/.config" "$config_dir" \
+            "$project_dir/.local" "$profile_dir"; do
+    [ ! -L "$path" ] || fail "refusing a symbolic link: $path"
+done
+mkdir -p "$config_dir"
+chmod 700 "$config_dir"
+mkdir "$lock_dir" 2>/dev/null ||
+    fail "another init-demo may be running; inspect $lock_dir before removing a stale lock"
+cleanup() {
+    [ -z "$profile_temp" ] || rm -f "$profile_temp"
+    [ -z "$sign_temp" ] || rm -rf "$sign_temp"
+    rmdir "$lock_dir" || :
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
 
 for path in "$ssh_dir" "$HOME/.config" "$config_dir" "$sign_dir" \
             "$project_dir/.local" "$profile_dir" \
@@ -68,9 +87,15 @@ if [ -e "$sign_key" ] && [ -e "$sign_cert" ]; then
 elif [ -e "$sign_key" ] || [ -e "$sign_cert" ]; then
     fail "Secure Boot identity is incomplete; inspect $sign_dir"
 else
+    sign_temp=$(mktemp -d "$sign_dir/.init-demo.XXXXXXXX")
     openssl req -new -x509 -newkey rsa:3072 -sha256 -noenc \
-        -keyout "$sign_key" -out "$sign_cert" \
+        -keyout "$sign_temp/db.key" -out "$sign_temp/db.pem" \
         -days 3650 -subj '/CN=HashBox Secure Boot'
+    chmod 600 "$sign_temp/db.key"
+    ln "$sign_temp/db.key" "$sign_key" || fail "Secure Boot key appeared during setup: $sign_key"
+    ln "$sign_temp/db.pem" "$sign_cert" || fail "Secure Boot certificate appeared during setup: $sign_cert"
+    rm -rf "$sign_temp"
+    sign_temp=
     printf 'Created Secure Boot identity: %s\n' "$sign_dir"
 fi
 chmod 600 "$sign_key"
@@ -79,7 +104,12 @@ if [ -e "$profile" ]; then
     [ -f "$profile" ] || fail "profile is not a regular file: $profile"
     printf 'Using existing profile: %s\n' "$profile"
 else
-    cp "$project_dir/examples/dev.toml" "$profile"
+    profile_temp=$(mktemp "$profile_dir/.dev.toml.XXXXXXXX")
+    cp "$project_dir/examples/dev.toml" "$profile_temp"
+    chmod 600 "$profile_temp"
+    ln "$profile_temp" "$profile" || fail "profile appeared during setup: $profile"
+    rm -f "$profile_temp"
+    profile_temp=
     printf 'Created profile: %s\n' "$profile"
 fi
 chmod 600 "$profile"

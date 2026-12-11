@@ -105,6 +105,11 @@ certificate validity. The private SSH key must be unencrypted because the
 CLI uses noninteractive SSH. On macOS, a signing key with extended ACL grants
 is rejected even after `chmod 600`; inspect it with `ls -le`.
 
+Only one `init-demo` can run for a home directory at a time. If profile copying
+fails, the final profile remains absent, so rerun the command. If a
+process is forcibly killed and the setup lock remains, verify that no setup
+is running before removing `~/.config/hashbox/.init-demo.lock`.
+
 The Secure Boot key stays outside the checkout. Source files are uploaded
 to Azure; the archive filter rejects the configured key and common
 encodings but cannot recognize every transformed or split copy. Inspect the
