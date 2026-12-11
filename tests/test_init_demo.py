@@ -50,7 +50,8 @@ class InitDemoTests(unittest.TestCase):
             self.root / ".local/profiles/dev.toml",
         ]
         for path in paths:
-            self.assertTrue(path.is_file(), path)
+            self.assertTrue(stat.S_ISREG(path.lstat().st_mode), path)
+            self.assertFalse(path.is_symlink(), path)
         for path in (paths[0], paths[2], paths[4]):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         derived_public = subprocess.check_output(

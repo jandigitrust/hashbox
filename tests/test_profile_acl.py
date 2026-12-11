@@ -1,4 +1,4 @@
-"""An SSH key with a macOS ACL must be rejected before Azure use."""
+"""Files with macOS ACLs must be rejected before Azure use."""
 
 import os
 from pathlib import Path
@@ -43,7 +43,25 @@ class ProfileACLTests(unittest.TestCase):
                 subprocess.run(["chmod", "+a", "everyone allow read", str(profile)], check=True)
                 with self.assertRaisesRegex(ConfigError, "configuration file has an extended ACL"):
                     load_azure_profile("dev", root)
-                subprocess.run(["chmod", "-N", str(profile)], check=True)
+                replacement = profile.with_name("safe.toml")
+                shutil.copyfile(profile, replacement)
+                replacement.chmod(0o600)
+                original_fstat = os.fstat
+                swapped = False
+
+                def swap_after_open(descriptor):
+                    nonlocal swapped
+                    metadata = original_fstat(descriptor)
+                    if not swapped:
+                        os.replace(replacement, profile)
+                        swapped = True
+                    return metadata
+
+                with patch("hashbox.project.config.os.fstat", side_effect=swap_after_open):
+                    with self.assertRaisesRegex(ConfigError, "configuration file has an extended ACL"):
+                        load_azure_profile("dev", root)
+                self.assertTrue(swapped)
+                self.assertEqual(load_azure_profile("dev", root).ssh_private_key, key)
                 subprocess.run(["chmod", "+a", "everyone allow read", str(key)], check=True)
                 with self.assertRaisesRegex(ConfigError, "SSH private key has an extended ACL"):
                     load_azure_profile("dev", root)
