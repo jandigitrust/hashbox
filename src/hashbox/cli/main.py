@@ -137,8 +137,9 @@ def _parser() -> argparse.ArgumentParser:
                      help="reuse this deallocated HashBox builder group, including without old local run state")
     resume = commands.add_parser("resume", help="resume an interrupted run with exact resource readback")
     resume.add_argument("run_id")
-    status = commands.add_parser("status", help="read local state and fresh Azure status")
+    status = commands.add_parser("status", help="summarize saved run state and fresh Azure readback")
     status.add_argument("run_id")
+    status.add_argument("--json", action="store_true", help="print the detailed machine-readable report")
     instance = commands.add_parser("instance", help="list, create or delete CVMs in one run-owned group")
     instance_commands = instance.add_subparsers(dest="instance_command")
     instance_list = instance_commands.add_parser("list", help="show current instances and count")
@@ -191,8 +192,9 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
         with timing.command(root, args.command, run_id=getattr(args, "run_id", None)) as journal:
             if _cloud_progress(args):
                 subcommand = getattr(args, f"{args.command}_command", None)
-                label = f"HashBox {args.command}" + (f" {subcommand}" if subcommand else "")
-                with progress.Progress(label) as view:
+                label = ("Status read" if args.command == "status" else
+                         f"HashBox {args.command}" + (f" {subcommand}" if subcommand else ""))
+                with progress.Progress(label, show_activity=args.command != "status") as view:
                     result = _execute(args, root, parser, journal)
                     view.result(result)
             else:
@@ -283,7 +285,12 @@ def _execute(args: argparse.Namespace, root: Path, parser: argparse.ArgumentPars
                           region=record.get("location"))
         demo.resume(root, args.run_id)
     elif args.command == "status":
-        print(json.dumps(demo.status(root, args.run_id), indent=2, sort_keys=True))
+        report = demo.status(root, args.run_id)
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            from hashbox.cli.status_view import render
+            print(render(report))
     elif args.command == "instance":
         if args.instance_command == "list":
             report = demo.list_instances(root, args.run_id)

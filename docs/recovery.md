@@ -7,6 +7,13 @@ requires exact resource readback; do not assume it had no effect. See
 [retained builder reuse](builder-reuse.md) for cloud claims and borrowed
 builders.
 
+`status` shows the saved checkpoint and last recorded error alongside fresh
+Azure group and VM reads. It does not inspect the remote systemd build unit,
+so `Image job (saved): submitted` does not mean the kernel is compiling now.
+Use `hashbox status RUN_ID --json` for the detailed report. A readback warning
+means the resource state is unknown; repeat or investigate that read before
+resuming. The suggested next command is guidance, not a recovery guarantee.
+
 ## Resume and Azure readback
 
 If the builder build outlives the SSH connection, use
