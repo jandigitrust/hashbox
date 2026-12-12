@@ -306,10 +306,19 @@ the [security boundary](../SECURITY.md) for the exact limitation.
 ```sh
 hashbox list
 hashbox status RUN_ID
+hashbox status RUN_ID --json
 hashbox attestor status RUN_ID
 hashbox instance list RUN_ID
 hashbox instance create RUN_ID
 ```
+
+`status` defaults to a short human summary: the saved checkpoint and last
+recorded error, separately from fresh Azure group and VM readbacks. A saved
+image-job submission does not prove the remote job is still running. Use
+`--json` for the detailed report and scripts; JSON stays on stdout, while
+terminal progress and the private operation-log path go to stderr. The
+suggested `resume` command is conditional: resume performs its own ownership
+and artifact checks and can refuse uncertain effects.
 
 `list` shows locally recorded runs and counts their current Azure CVMs;
 `instance list RUN_ID` shows the count, names, power states and addresses in

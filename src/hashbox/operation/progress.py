@@ -22,12 +22,14 @@ def _elapsed(seconds: float) -> str:
 
 class Progress:
     def __init__(self, label: str, *, stream: TextIO | None = None,
-                 initial_delay: float = 5.0, interval: float = 15.0) -> None:
+                 initial_delay: float = 5.0, interval: float = 15.0,
+                 show_activity: bool = True) -> None:
         self.label = label
         self.stream = sys.stderr if stream is None else stream
         self.enabled = self.stream.isatty()
         self.initial_delay = initial_delay
         self.interval = interval
+        self.show_activity = show_activity
         self.started = 0.0
         self.stage_name = "working"
         self.activity_name: str | None = None
@@ -105,7 +107,7 @@ class Progress:
     def _report_locked(self) -> None:
         count = (f"{self.completed}/{self.total} steps; "
                  if self.completed is not None and self.total is not None else "")
-        activity = f"; {self.activity_name}" if self.activity_name else ""
+        activity = f"; {self.activity_name}" if self.show_activity and self.activity_name else ""
         self._write(f"{self.label}: {count}{self.stage_name}{activity} "
                     f"({_elapsed(time.monotonic() - self.started)} elapsed)")
         self.reported = True

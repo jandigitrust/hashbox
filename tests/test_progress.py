@@ -36,7 +36,7 @@ class ProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             terminal = Terminal()
-            view = progress.Progress("HashBox status", stream=terminal,
+            view = progress.Progress("Status read", stream=terminal,
                                      initial_delay=0.01, interval=0.01)
             stdout = io.StringIO()
 
@@ -48,10 +48,10 @@ class ProgressTests(unittest.TestCase):
                     patch.object(cli, "repository_root", return_value=root), \
                     patch.object(cli.demo, "status", side_effect=observe), \
                     redirect_stdout(stdout):
-                self.assertEqual(cli.main(["status", "0123456789abcdef"]), 0)
+                self.assertEqual(cli.main(["status", "0123456789abcdef", "--json"]), 0)
 
             self.assertEqual(json.loads(stdout.getvalue()), {"status": "ok"})
-            self.assertIn("HashBox status: completed after", terminal.getvalue())
+            self.assertIn("Status read: completed after", terminal.getvalue())
             self.assertEqual(timing.summaries(root)[0]["status"], "ok")
 
     def test_confirmed_stage_and_active_cloud_operation_share_timing(self):
@@ -83,6 +83,19 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(terminal.getvalue(), before)
         self.assertFalse(cli._cloud_progress(cli._parser().parse_args(["timings"])))
         self.assertTrue(cli._cloud_progress(cli._parser().parse_args(["regions", "--profile", "dev"])))
+
+    def test_status_heartbeat_names_read_without_low_level_azure_command(self):
+        terminal = Terminal()
+        view = progress.Progress("Status read", stream=terminal, initial_delay=0.01,
+                                 interval=0.01, show_activity=False)
+        with view:
+            progress.stage("checking builder resource group")
+            with progress.activity("azure-cli", "group-exists"):
+                self.assertTrue(terminal.reported.wait(1))
+        shown = terminal.getvalue()
+        self.assertIn("Status read: checking builder resource group", shown)
+        self.assertNotIn("working", shown)
+        self.assertNotIn("azure-cli group-exists", shown)
 
 
 if __name__ == "__main__":

@@ -613,12 +613,20 @@ def _resume_locked(root: Path, run_id: str) -> str:
 
 def status(root: Path, run_id: str) -> dict:
     """Read local state and fresh Azure group/VM facts without mutation."""
+    progress.stage("reading saved run")
     record = state.load(root, run_id)
     azure = AzureCLI(record["subscription_id"])
+    job = record.get("builder_image_job")
     result: dict[str, Any] = {
         "run_id": run_id, "phase": record["phase"],
+        "saved_at": record.get("updated_at"),
+        "region": record.get("location"),
         "builder_owner_run_id": record.get("builder_owner_run_id", run_id),
         "builder_disposition": record.get("builder_disposition", "delete"),
+        "builder_image_job": ({key: job[key] for key in
+                               ("status", "unit", "at", "deallocated_before_resume") if key in job}
+                              if isinstance(job, dict) else None),
+        "builder_image_job_attempts": record.get("builder_resume_build_attempts"),
         "source_archive_sha256": record["artifacts"].get("source_archive_sha256"),
         "base_vhd_sha256": record["artifacts"].get("base_vhd_sha256"),
         "derived_vhd_sha256": record["artifacts"].get("derived_vhd_sha256"),
@@ -635,6 +643,7 @@ def status(root: Path, run_id: str) -> dict:
         "groups": {}, "errors": record.get("errors", []),
     }
     for role, group in record["groups"].items():
+        progress.stage(f"checking {role} resource group")
         try:
             present = azure.group_exists(group["name"])
             if present:
@@ -648,6 +657,7 @@ def status(root: Path, run_id: str) -> dict:
             result["groups"][role] = {"name": group["name"], "status": "unreachable-or-foreign", "error": str(error)}
     version_id = record["resources"].get("gallery_version_id")
     if version_id and result["groups"].get("image", {}).get("status") == "owned-present":
+        progress.stage("checking Gallery version")
         try:
             observed = azure.json("rest", "--method", "get", "--url",
                                   f"https://management.azure.com{version_id}?api-version=2025-12-03", timeout=120)
@@ -677,6 +687,7 @@ def status(root: Path, run_id: str) -> dict:
             result["gallery"] = {"status": "unreachable-or-foreign", "error": str(error)}
     builder_vm = record["resources"].get("builder_vm_name")
     if builder_vm and result["groups"].get("builder", {}).get("status") in {"owned-present", "borrowed-present"}:
+        progress.stage("checking builder VM power")
         try:
             view = azure.json("vm", "get-instance-view", "--resource-group",
                               record["groups"]["builder"]["name"], "--name", builder_vm, timeout=90)
@@ -687,6 +698,7 @@ def status(root: Path, run_id: str) -> dict:
     vm = record["resources"].get("cvm_name")
     if (vm and result["groups"].get("cvm", {}).get("status") == "owned-present" and
             record.get("instances", {}).get(vm, {}).get("status") not in {"deleted", "deleted-with-group"}):
+        progress.stage("checking CVM power")
         try:
             view = azure.json("vm", "get-instance-view", "--resource-group",
                               record["groups"]["cvm"]["name"], "--name", vm, timeout=90)
@@ -694,10 +706,12 @@ def status(root: Path, run_id: str) -> dict:
                                           if code.startswith("PowerState/")]
         except Exception as error:
             result["cvm_power_states"] = [f"unreachable: {error}"]
+    progress.stage("listing CVM instances")
     try:
         result["instance_summary"] = list_instances(root, run_id)
     except Exception as error:
         result["instance_summary"] = {"status": "unreachable", "error": str(error)}
+    result["observed_at"] = state.utc_now()
     return result
 
 

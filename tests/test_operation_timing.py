@@ -80,7 +80,7 @@ class TimingTests(unittest.TestCase):
             with patch.object(cli, "repository_root", return_value=Path(directory)), \
                     patch.object(cli.demo, "status", return_value={"status": "ok"}), \
                     redirect_stdout(out), redirect_stderr(err):
-                self.assertEqual(cli.main(["status", "0123456789abcdef"]), 0)
+                self.assertEqual(cli.main(["status", "0123456789abcdef", "--json"]), 0)
             self.assertEqual(json.loads(out.getvalue()), {"status": "ok"})
             self.assertIn("Operation log:", err.getvalue())
 
