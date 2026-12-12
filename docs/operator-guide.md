@@ -197,6 +197,22 @@ unfinished run updates its own SSH rule when resumed. It will not change an
 unowned NSG or widen access to a range larger than one IPv4 address. The
 command needs permission to update NSG rules; it creates no new VM.
 
+The public IP can change while Azure creates the builder. The CLI checks it
+again immediately before the first builder SSH connection. If the check finds
+a change, the run stops and deallocates the builder. To recover the same run:
+
+```sh
+hashbox access sync --profile dev
+hashbox resume RUN_ID
+```
+
+For an unfinished run, `access sync` updates the profile; `resume` verifies
+ownership, starts the deallocated builder and updates its exact SSH rule before
+connecting. `resume` starts billable compute again. If SSH still times out while
+the HTTPS IP matches the profile, check whether VPN, proxy or local network
+policy sends or blocks TCP port 22 differently. Supply the actual SSH egress
+`/32` with `access sync --ssh-source ADDRESS/32` when it differs from HTTPS.
+
 `--region` overrides the profile's default for this run. The builder, staging
 Blob, Gallery and image version, and CVM all use the chosen region. The saved
 run region is used if a builder resume is needed. A later run automatically

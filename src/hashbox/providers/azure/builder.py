@@ -17,10 +17,11 @@ import tarfile
 import tempfile
 import time
 
-from hashbox.build.remote import RemoteSSH, pinned_host_key
+from hashbox.build.remote import RemoteError, RemoteSSH, pinned_host_key
 from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state, timing
-from hashbox.project.config import AzureProfile
+from hashbox.project.config import AzureProfile, ConfigError
+from hashbox.project.setup import current_ssh_source
 from .cli import AzureCLI, power_codes
 from . import builder_claim
 from .errors import DemoError, _log, _require
@@ -236,8 +237,30 @@ def _connect_builder(root: Path, profile: AzureProfile, azure: AzureCLI, record:
     ip = record["resources"]["builder_public_ip"]
     known_hosts = state.run_path(root, record["run_id"]) / "builder.known_hosts"
     pinned_host_key(azure, group, vm, ip, known_hosts)
+    if not os.environ.get("HASHBOX_DEMO_SSH_SOURCE_CIDR"):
+        try:
+            observed = current_ssh_source()
+        except ConfigError:
+            observed = None  # The earlier CLI admission still selected an explicit /32.
+        saved_source = record["resources"].get("builder_ssh_source_cidr", profile.ssh_source_cidr)
+        if observed and observed != saved_source:
+            raise DemoError(
+                f"operator IP changed before builder SSH; run 'hashbox access sync --profile {profile.name}' "
+                f"then 'hashbox resume {record['run_id']}'. If HTTPS and SSH use different exits, "
+                "choose the SSH /32 with access sync --ssh-source."
+            )
     remote = RemoteSSH(ip, profile.ssh_private_key, known_hosts)
-    remote.run(["true"], timeout=60)
+    try:
+        remote.run(["true"], timeout=60)
+    except RemoteError as error:
+        if "timed out" in str(error).lower():
+            raise DemoError(
+                f"builder SSH port 22 timed out; check the SSH egress route and owned NSG rule. "
+                f"Then run 'hashbox access sync --profile {profile.name}' and "
+                f"'hashbox resume {record['run_id']}'. If SSH exits through another IP, "
+                "pass --ssh-source ADDRESS/32 to access sync."
+            ) from error
+        raise
     return remote
 
 
