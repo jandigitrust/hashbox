@@ -37,13 +37,15 @@ the [operator guide](docs/operator-guide.md#requirements). Install
 git clone https://github.com/jandigitrust/hashbox.git
 cd hashbox
 pipx install --editable .
+az login
 ./bin/init-demo
 ```
 
 The bootstrap creates an owner-only `dev` profile, SSH key pair and Secure
-Boot signing identity if they are absent. Edit
-`.local/profiles/dev.toml`, at least its `subscription_id` and
-`access.ssh_source` placeholders. Keep the signing key outside the
+Boot signing identity if they are absent. In a terminal it proposes the
+selected Azure subscription and a detected public SSH source; confirm both.
+Run `hashbox setup --profile dev` to fill remaining placeholders or edit
+`.local/profiles/dev.toml` manually. Keep the signing key outside the
 checkout and inspect the source for key material before a run. The
 [setup procedure](docs/operator-guide.md#prepare-azure-access-and-local-files)
 explains the fields and checks.
@@ -52,7 +54,6 @@ explains the fields and checks.
 creating any:
 
 ```sh
-az login
 hashbox regions --profile dev
 hashbox run --profile dev --region REGION
 ```
@@ -61,7 +62,15 @@ hashbox run --profile dev --region REGION
 Enter; `--builder-size` selects one without a prompt. The displayed time
 covers only the cold Guix image stage; the small builder's estimate is
 unmeasured. See [builder sizing](docs/builder-sizing.md). Save the printed
-run ID. Inspect status and explicitly delete run-owned resources when finished:
+run ID.
+
+Before SSH work, the CLI compares the profile's `/32` with the observed public
+IP and offers to sync the profile and exact owned Azure SSH rules if it changed.
+Use `hashbox access sync --profile dev` to do this separately for retained
+builders and existing CVMs. Confirm that the observed HTTPS IP is also your SSH
+egress IP; see the [operator guide](docs/operator-guide.md#ssh-source-changes).
+
+Inspect status and explicitly delete run-owned resources when finished:
 
 ```sh
 hashbox status RUN_ID

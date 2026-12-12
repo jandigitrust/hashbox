@@ -28,6 +28,7 @@ class BuilderSizeCLITests(unittest.TestCase):
         errors = io.StringIO()
         with patch.dict(os.environ, environment or {}, clear=True), \
                 patch.object(cli, "repository_root", return_value=Path("/test")), \
+                patch.object(cli, "_ensure_ssh_source"), \
                 patch.object(cli.demo, "run") as run, \
                 patch.object(cli.sys, "stdin", stdin), \
                 redirect_stdout(output), redirect_stderr(errors):

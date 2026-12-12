@@ -9,8 +9,11 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from hashbox.project.config import VM_SIZE
+from hashbox.operation import state
+from hashbox.project.config import ConfigError, VM_SIZE, load_azure_profile
 from hashbox.project.root import repository_root
+from hashbox.project.setup import configure, current_ssh_source
+from hashbox.providers.azure import access
 from hashbox.providers.azure import demo
 from hashbox.providers.azure import measurements
 from hashbox.source import attestor
@@ -61,12 +64,41 @@ def _select_builder_size(requested: str | None) -> str:
     return selected
 
 
+def _ensure_ssh_source(root: Path, name: str) -> None:
+    """Check before SSH effects; an explicit environment override is intentional."""
+    profile = load_azure_profile(name, root)
+    if os.environ.get("HASHBOX_DEMO_SSH_SOURCE_CIDR"):
+        return
+    try:
+        observed = current_ssh_source()
+    except ConfigError as error:
+        print(f"IP discovery unavailable: {error}.", file=sys.stderr)
+        if sys.stdin.isatty() and input(f"Continue with configured {profile.ssh_source_cidr}? [y/N] ").strip().lower() in {"y", "yes"}:
+            return
+        raise ConfigError(f"{error}; use HASHBOX_DEMO_SSH_SOURCE_CIDR to select an "
+                          "explicit SSH /32 if HTTPS and SSH use different routes") from error
+    if observed == profile.ssh_source_cidr:
+        return
+    print(f"Configured SSH source {profile.ssh_source_cidr} differs from observed {observed}.")
+    if not sys.stdin.isatty() or input("Sync the profile and owned Azure SSH rules? [y/N] ").strip().lower() not in {"y", "yes"}:
+        raise ConfigError(f"run 'hashbox access sync --profile {name}' before using SSH")
+    access.sync(root, name, source=observed, yes=True)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hashbox", description="Build and manage Secure Boot Azure CVM instances",
         epilog="Install: pipx install --editable .; prepare local files with ./bin/init-demo. See README.md.",
     )
     commands = parser.add_subparsers(dest="command")
+    setup = commands.add_parser("setup", help="fill missing subscription and SSH source in the local profile")
+    setup.add_argument("--profile", default="dev", help="profile name; default: dev")
+    access_command = commands.add_parser("access", help="check and update owned Azure SSH ingress")
+    access_commands = access_command.add_subparsers(dest="access_command", required=True)
+    access_sync = access_commands.add_parser("sync", help="sync local SSH source and owned Azure NSG rules")
+    access_sync.add_argument("--profile", default="dev", help="profile name; default: dev")
+    access_sync.add_argument("--ssh-source", help="explicit IPv4 /32 when HTTPS and SSH use different routes")
+    access_sync.add_argument("--yes", action="store_true", help="confirm the displayed changes without a prompt")
     regions = commands.add_parser("regions", help="find CVM quota across this subscription's Azure regions")
     regions.add_argument("--profile", required=True, help="NAME from .local/profiles/NAME.toml")
     regions.add_argument("--builder-size", type=_builder_size_argument,
@@ -143,7 +175,11 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
         return 2
     try:
         root = repository_root(project_root or Path.cwd())
-        if args.command == "regions":
+        if args.command == "setup":
+            configure(root, args.profile)
+        elif args.command == "access":
+            access.sync(root, args.profile, source=args.ssh_source, yes=args.yes)
+        elif args.command == "regions":
             report = demo.regions(root, args.profile, args.builder_size)
             if args.json:
                 print(json.dumps(report, indent=2, sort_keys=True))
@@ -180,11 +216,13 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                 if report["unreachable_run_count"]:
                     print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
         elif args.command == "run":
+            _ensure_ssh_source(root, args.profile)
             builder_size = _select_builder_size(args.builder_size)
             demo.run(root, args.profile, args.region, args.group, args.name,
                      args.delete_builder, args.fresh_builder, args.builder_group,
                      builder_size=builder_size)
         elif args.command == "resume":
+            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
             demo.resume(root, args.run_id)
         elif args.command == "status":
             print(json.dumps(demo.status(root, args.run_id), indent=2, sort_keys=True))
@@ -202,6 +240,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                     if report.get("foreign_vm_count"):
                         print(f"Other VMs in group: {report['foreign_vm_count']}")
             elif args.instance_command == "create":
+                _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
                 demo.create_instance(root, args.run_id, args.name)
             elif args.instance_command == "delete":
                 demo.delete_instance(root, args.run_id, args.name)
@@ -217,6 +256,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
         elif args.command == "cleanup":
             demo.cleanup(root, args.run_id)
         elif args.command == "measurements":
+            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
             print(json.dumps(measurements.export(root, args.run_id, args.output, args.name), sort_keys=True))
         elif args.command == "attestor":
             if args.attestor_command == "check":
@@ -231,6 +271,7 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
                     print("Build the new OCI image with: hashbox attestor build")
                     print("New image builds use the updated pin; existing Gallery images stay unchanged.")
             elif args.attestor_command == "status":
+                _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
                 print(json.dumps(demo.attestor_status(root, args.run_id, args.name), indent=2, sort_keys=True))
             elif args.attestor_command == "build":
                 attestor.advise(root, operation="Attestor OCI build")

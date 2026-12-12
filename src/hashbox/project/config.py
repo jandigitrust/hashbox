@@ -29,6 +29,13 @@ class ConfigError(ValueError):
     """An Azure profile is missing or malformed."""
 
 
+def profile_path(name: str, root: Path) -> Path:
+    _string(name, PROFILE_NAME, "profile name")
+    configured = os.environ.get("HASHBOX_DEMO_PROFILE_FILE")
+    return (Path(configured).expanduser() if configured else
+            repository_root(root) / ".local" / "profiles" / f"{name}.toml")
+
+
 @dataclass(frozen=True)
 class AzureProfile:
     name: str
@@ -44,6 +51,14 @@ class AzureProfile:
     secure_boot_certificate: Path | None
 
 
+@dataclass(frozen=True)
+class RegionProfile:
+    name: str
+    subscription_id: str
+    builder_size: str
+    cvm_size: str
+
+
 def _read_toml(path: Path) -> dict:
     flags = os.O_RDONLY | os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):
@@ -51,6 +66,8 @@ def _read_toml(path: Path) -> dict:
     try:
         descriptor = os.open(path, flags)
     except OSError as error:
+        if error.errno == errno.ENOENT:
+            raise ConfigError(f"profile is missing: {path}; run ./bin/init-demo") from error
         raise ConfigError(f"cannot open configuration: {path}: {error}") from error
     try:
         metadata = os.fstat(descriptor)
@@ -59,6 +76,7 @@ def _read_toml(path: Path) -> dict:
             or metadata.st_size < 1
             or metadata.st_size > MAX_CONFIG_BYTES
             or metadata.st_mode & 0o077
+            or metadata.st_uid != os.getuid()
         ):
             raise ConfigError(f"unsafe configuration file: {path}")
         _reject_extended_acl(descriptor, "configuration file")
@@ -103,25 +121,42 @@ def _reject_extended_acl(descriptor: int, label: str) -> None:
         raise ConfigError(f"{label} ACL could not be checked") from error
 
 
-def load_azure_profile(name: str, root: Path | None = None, *,
-                       builder_size_override: str | None = None) -> AzureProfile:
-    _string(name, PROFILE_NAME, "profile name")
-    project = repository_root(root or Path(__file__).resolve().parents[3])
-    configured = os.environ.get("HASHBOX_DEMO_PROFILE_FILE")
-    path = Path(configured).expanduser() if configured else project / ".local" / "profiles" / f"{name}.toml"
-    data = _read_toml(path)
+def _base_fields(data: dict, name: str, builder_size_override: str | None) -> tuple[str, str, str]:
     if data.get("name") != name or data.get("schema") != "hashbox.azure-profile/v4":
         raise ConfigError("Azure profile name or schema differs from the request")
     try:
         subscription = str(uuid.UUID(data["subscription_id"]))
-        location = _string(data["location"], REGION, "Azure region")
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ConfigError("subscription_id must be an Azure subscription UUID; "
+                          f"run 'hashbox setup --profile {name}'") from error
+    try:
         build = data["build"]
         deployment = data["deployment"]
-        access = data["access"]
         selected_size = (builder_size_override if builder_size_override is not None
                          else os.environ.get("HASHBOX_DEMO_BUILDER_SIZE", build["vm_size"]))
-        builder_size = _string(selected_size, VM_SIZE, "builder size")
-        cvm_size = _string(deployment["vm_size"], VM_SIZE, "CVM size")
+        return (subscription, _string(selected_size, VM_SIZE, "builder size"),
+                _string(deployment["vm_size"], VM_SIZE, "CVM size"))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ConfigError(f"Azure profile sizes are incomplete or invalid: {error}") from error
+
+
+def load_region_profile(name: str, root: Path, *,
+                        builder_size_override: str | None = None) -> RegionProfile:
+    """Only quota inputs are needed to list regions; SSH setup can follow."""
+    data = _read_toml(profile_path(name, root))
+    subscription, builder_size, cvm_size = _base_fields(data, name, builder_size_override)
+    return RegionProfile(name, subscription, builder_size, cvm_size)
+
+
+def load_azure_profile(name: str, root: Path | None = None, *,
+                       builder_size_override: str | None = None) -> AzureProfile:
+    project = repository_root(root or Path(__file__).resolve().parents[3])
+    data = _read_toml(profile_path(name, project))
+    subscription, builder_size, cvm_size = _base_fields(data, name, builder_size_override)
+    try:
+        location = _string(data["location"], REGION, "Azure region")
+        build = data["build"]
+        access = data["access"]
         image_version = build["source_image_version"]
         if image_version != "auto":
             image_version = _string(image_version, IMAGE_VERSION, "builder image version")
@@ -163,12 +198,17 @@ def load_azure_profile(name: str, root: Path | None = None, *,
     if " ".join(generated.split()[:2]) != key.public_key:
         raise ConfigError("SSH private and public keys differ")
     cidr = os.environ.get("HASHBOX_DEMO_SSH_SOURCE_CIDR", access.get("ssh_source", ""))
+    if not isinstance(cidr, str) or not cidr.endswith("/32"):
+        raise ConfigError("access.ssh_source must be an explicit IPv4 /32; "
+                          f"run 'hashbox setup --profile {name}'")
     try:
         network = ipaddress.ip_network(cidr, strict=True)
     except ValueError as error:
-        raise ConfigError("SSH source must be an explicit IPv4 /32") from error
+        raise ConfigError("access.ssh_source must be an explicit IPv4 /32; "
+                          f"run 'hashbox setup --profile {name}'") from error
     if network.version != 4 or network.prefixlen != 32:
-        raise ConfigError("SSH source must be an explicit IPv4 /32")
+        raise ConfigError("access.ssh_source must be an explicit IPv4 /32; "
+                          f"run 'hashbox setup --profile {name}'")
     return AzureProfile(
         name=name,
         subscription_id=subscription,

@@ -679,31 +679,36 @@ def _sync_builder_owner_ssh_cidr(root: Path, record: dict, cidr: str) -> None:
             state.save(root, owner)
 
 
-def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
-    builder_claim.assert_held(azure, record)
+def _builder_ssh_cidr(azure: AzureCLI, record: dict) -> str:
+    """Read the exact owned NSG and its single expected SSH rule."""
     _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"] + "-nsg"
     expected_id = (record["groups"]["builder"]["id"] +
                    "/providers/Microsoft.Network/networkSecurityGroups/" + name)
-    def observed_cidr() -> str:
-        observed = azure.json("network", "nsg", "show", "--resource-group",
-                              record["groups"]["builder"]["name"], "--name", name)
-        tags = observed.get("tags") or {}
-        _require(observed.get("id", "").casefold() == expected_id.casefold() and
-                 tags.get("hashbox_demo_run") == _owner(record) and
-                 tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
-        rules = observed.get("securityRules") or []
-        _require(len(rules) == 1 and rules[0].get("name") == "AllowOperatorSSH",
-                 "builder NSG has unexpected security rules")
-        rule = rules[0]
-        expected = {"priority": 100, "direction": "Inbound", "access": "Allow",
-                    "protocol": "Tcp", "sourcePortRange": "*",
-                    "destinationPortRange": "22", "destinationAddressPrefix": "*"}
-        _require(all(rule.get(key) == value for key, value in expected.items()),
-                 "builder SSH rule properties differ")
-        return rule.get("sourceAddressPrefix", "")
+    observed = azure.json("network", "nsg", "show", "--resource-group",
+                          record["groups"]["builder"]["name"], "--name", name)
+    tags = observed.get("tags") or {}
+    _require(observed.get("id", "").casefold() == expected_id.casefold() and
+             tags.get("hashbox_demo_run") == _owner(record) and
+             tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
+    rules = observed.get("securityRules") or []
+    _require(len(rules) == 1 and rules[0].get("name") == "AllowOperatorSSH",
+             "builder NSG has unexpected security rules")
+    rule = rules[0]
+    expected = {"priority": 100, "direction": "Inbound", "access": "Allow",
+                "protocol": "Tcp", "sourcePortRange": "*",
+                "destinationPortRange": "22", "destinationAddressPrefix": "*"}
+    _require(all(rule.get(key) == value for key, value in expected.items()),
+             "builder SSH rule properties differ")
+    return rule.get("sourceAddressPrefix", "")
 
-    current = observed_cidr()
+
+def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
+    builder_claim.assert_held(azure, record)
+    current = _builder_ssh_cidr(azure, record)
+    name = record["resources"]["builder_vm_name"] + "-nsg"
+    expected_id = (record["groups"]["builder"]["id"] +
+                   "/providers/Microsoft.Network/networkSecurityGroups/" + name)
     pending = record.get("builder_ssh_rule_update") or {}
     if pending.get("status") == "submitted":
         _require(current == pending.get("to"),
@@ -730,7 +735,7 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
                          "--name", "AllowOperatorSSH", "--source-address-prefixes", cidr, timeout=180)
     _require(updated.get("sourceAddressPrefix") == cidr and updated.get("provisioningState") == "Succeeded",
              "builder SSH rule update was not confirmed")
-    _require(observed_cidr() == cidr, "builder SSH rule update readback differs")
+    _require(_builder_ssh_cidr(azure, record) == cidr, "builder SSH rule update readback differs")
     record["builder_ssh_rule_update"]["status"] = "verified"
     record["resources"]["builder_ssh_source_cidr"] = cidr
     state.save(root, record)
