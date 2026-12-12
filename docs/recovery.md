@@ -22,6 +22,15 @@ unconfirmed or incomplete resource is not blindly overwritten: inspect
 submitted start, deallocate or delete is not resent while its result remains
 unconfirmed. The builder's temporary Blob grant is removed and its VM is
 deallocated or deleted after full Blob readback, before Gallery publication.
+If the builder was deallocated during a detached image job, `resume` starts
+the same owned VM, checks the recorded unit and VHD files, and starts the next
+bounded job attempt only if the old unit stopped and no VHD or checksum exists.
+The saved source tree and Guix store stay on the builder disk. Completed Guix
+derivations can be reused, but compilation interrupted inside one derivation,
+including the kernel, may start over. An active old unit is observed without
+starting another build; a partial VHD is retained for inspection. Updating
+the CLI does not change the run's saved source archive or the already running
+builder script, so verbose Guix logs require a new run with the updated source.
 If local resume admission fails for a current-format run, the controller checks
 the Azure subscription and exact resource ownership, attempts to revoke its
 temporary builder Blob grant, then attempts to deallocate the builder VM and CVM.

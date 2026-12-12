@@ -280,7 +280,9 @@ terminal. It also appends the received stream to the owner-only
 `.local/demo-runs/RUN_ID/builder-live.log`, which Git ignores. Redirected output
 keeps the file but does not draw the terminal view. A disconnected SSH stream
 may leave a gap in this local log; `resume` attaches to the latest journal
-lines. The separate systemd unit readback and VHD checks determine whether the
+lines. New image jobs request verbose Guix logs so kernel compile messages can
+appear in the view; the CLI does not derive a percent from them. The separate
+systemd unit readback and VHD checks determine whether the
 build succeeded. See [builder progress](builder-progress.md) for the display
 and reconnect limits.
 

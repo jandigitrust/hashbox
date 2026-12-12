@@ -1,4 +1,4 @@
-# HashBox Preview
+# HashBox
 
 HashBox is a checkout-based command-line demo that builds a signed Guix Gen2
 VHD on an Azure builder, publishes an exact Azure Compute Gallery image
