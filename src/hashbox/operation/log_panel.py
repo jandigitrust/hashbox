@@ -10,6 +10,8 @@ import threading
 import time
 from typing import TextIO
 
+from hashbox.build.metrics import BuilderMetrics
+
 
 class LogPanel:
     def __init__(self, *, stream: TextIO | None = None, enabled: bool | None = None,
@@ -26,6 +28,9 @@ class LogPanel:
         self.lines: deque[str] = deque(maxlen=self.rows)
         self.count = 0
         self.status = "connecting to builder journal"
+        self.metrics: BuilderMetrics | None = None
+        self.metrics_at: float | None = None
+        self.metrics_unavailable = False
         self._rendered = False
         self._last_render = 0.0
         self._lock = threading.Lock()
@@ -57,7 +62,8 @@ class LogPanel:
             self.count += 1
             if self.status == "connecting to builder journal":
                 self.status = "receiving build output"
-            kernel_derivation = "linux-libre-hashbox-coco" in safe and safe.endswith(".drv")
+            kernel_derivation = ("linux-libre-hashbox-coco" in safe and
+                                 safe.endswith((".drv", ".drv...")))
             if kernel_derivation and safe.startswith("successfully built "):
                 self.status = "kernel derivation built"
             elif kernel_derivation and (safe.startswith("building ") or
@@ -78,6 +84,14 @@ class LogPanel:
             if self.enabled and changed:
                 self._render()
 
+    def set_metrics(self, value: BuilderMetrics | None) -> None:
+        with self._lock:
+            self.metrics = value
+            self.metrics_at = time.monotonic() if value is not None else None
+            self.metrics_unavailable = value is None
+            if self.enabled:
+                self._render()
+
     def _tick(self) -> None:
         while not self._stop.wait(1.0):
             with self._lock:
@@ -87,8 +101,16 @@ class LogPanel:
     def _render(self) -> None:
         elapsed = int(time.monotonic() - self.started)
         header = f"Builder: {self.status} | {self.count} lines | {elapsed // 60}m {elapsed % 60:02d}s"
+        if self.metrics is not None and self.metrics_at is not None:
+            first_metric, second_metric = self.metrics.display()
+            second_metric += f" | {int(time.monotonic() - self.metrics_at)}s old"
+        elif self.metrics_unavailable:
+            first_metric, second_metric = "Builder metrics unavailable; retrying", ""
+        else:
+            first_metric, second_metric = "Waiting for builder metrics", ""
         footer = f"Latest {self.rows} lines; saved stream: builder-live.log"
-        contents = [header, *([""] * (self.rows - len(self.lines))), *self.lines, footer]
+        contents = [header, first_metric, second_metric,
+                    *([""] * (self.rows - len(self.lines))), *self.lines, footer]
         previous = f"\x1b[{len(contents)}F" if self._rendered else ""
         width = min(self.width, shutil.get_terminal_size((self.width, 24)).columns)
         frame = "".join("\x1b[2K" + content[:max(1, width - 1)] + "\n" for content in contents)
