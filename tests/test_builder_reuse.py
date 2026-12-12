@@ -5,13 +5,14 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import tarfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from hashbox.build.remote import RemoteSSH
+from hashbox.build.remote import RemoteError, RemoteSSH
 from hashbox.project.config import AzureProfile
 from hashbox.operation import state
 from hashbox.providers.azure import builder, builder_claim, demo, gallery
@@ -321,6 +322,8 @@ class BuilderReuseTests(unittest.TestCase):
                                             r["resources"].update(cvm_public_ip="192.0.2.20")))
             stack.enter_context(patch.object(demo, "create_archive", side_effect=self.archive))
             pin = stack.enter_context(patch.object(builder, "pinned_host_key"))
+            stack.enter_context(patch.object(builder, "current_ssh_source",
+                                            return_value=self.profile.ssh_source_cidr))
             ssh = stack.enter_context(patch.object(builder, "RemoteSSH", return_value=remote))
             def synthetic_build(root, profile, azure, record, **_):
                 demo._connect_builder(root, profile, azure, record)
@@ -355,6 +358,34 @@ class BuilderReuseTests(unittest.TestCase):
                     remote.run.assert_called_once_with(["true"], timeout=60)
                     self.assertIn("start", azure.actions)
                     self.assertIn("deallocate", azure.actions)
+
+    def test_builder_checks_for_ip_drift_immediately_before_ssh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            with patch.object(builder.builder_claim, "assert_held"), \
+                    patch.object(builder, "pinned_host_key"), \
+                    patch.object(builder, "current_ssh_source", return_value="198.51.100.2/32"), \
+                    patch.object(builder, "RemoteSSH") as ssh, \
+                    patch.dict(os.environ, {"HASHBOX_DEMO_SSH_SOURCE_CIDR": ""}):
+                with self.assertRaisesRegex(DemoError, "hashbox access sync"):
+                    builder._connect_builder(root, self.profile, object(), record)
+                ssh.assert_not_called()
+
+    def test_builder_ssh_timeout_explains_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            record = self.borrower(root)
+            remote = MagicMock()
+            remote.run.side_effect = RemoteError("ssh: connect: Operation timed out")
+            with patch.object(builder.builder_claim, "assert_held"), \
+                    patch.object(builder, "pinned_host_key"), \
+                    patch.object(builder, "current_ssh_source",
+                                 return_value=self.profile.ssh_source_cidr), \
+                    patch.object(builder, "RemoteSSH", return_value=remote), \
+                    patch.dict(os.environ, {"HASHBOX_DEMO_SSH_SOURCE_CIDR": ""}):
+                with self.assertRaisesRegex(DemoError, "builder SSH port 22 timed out.*hashbox resume"):
+                    builder._connect_builder(root, self.profile, object(), record)
 
     def test_builder_ssh_command_enforces_pinned_host_key(self):
         with tempfile.TemporaryDirectory() as directory:

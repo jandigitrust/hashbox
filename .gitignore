@@ -1,5 +1,5 @@
 # HashBox-owned local state and generated evidence. These paths may contain
-# credentials, resource identifiers, logs, checkpoints, or large artifacts.
+# credentials, resource identifiers, operation timing logs, checkpoints, or large artifacts.
 /.local/
 /dist/
 /logs/

@@ -18,7 +18,7 @@ from hashbox.build.remote import RemoteSSH
 from hashbox.build.signing import certificate_identity
 from hashbox.build.source_archive import create as create_archive, sha256_file
 from hashbox.operation import state
-from hashbox.project.config import load_azure_profile
+from hashbox.project.config import load_azure_profile, load_region_profile
 from hashbox.source.attestor import advise as advise_attestor
 from .admission import _account_preflight, _absent_groups, _retail_vm_hourly, available_regions
 from .arm_templates import verify as verify_arm_templates
@@ -151,7 +151,7 @@ def _finish_new_build(root: Path, profile: Any, azure: AzureCLI, record: dict,
 
 def regions(root: Path, profile_name: str, builder_size: str | None = None) -> dict:
     """Read CVM SKU availability and remaining quota across this subscription's regions."""
-    profile = load_azure_profile(profile_name, root, builder_size_override=builder_size)
+    profile = load_region_profile(profile_name, root, builder_size_override=builder_size)
     return available_regions(AzureCLI(profile.subscription_id), profile)
 
 

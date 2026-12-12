@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import secrets
 
+from . import timing
+
 SCHEMA = "hashbox.demo-run/v1"
 RUN_ID = re.compile(r"[0-9a-f]{16}\Z")
 GROUP_NAME = re.compile(r"[a-z][a-z0-9-]{2,79}\Z")
@@ -123,6 +125,8 @@ def create(project: Path, *, subscription_id: str, location: str, profile: str,
         "errors": [],
     }
     save(project, record)
+    timing.bind_run(run_id)
+    timing.phase("allocated")
     return record
 
 
@@ -250,6 +254,7 @@ def advance(project: Path, record: dict, phase: str, **values: object) -> None:
     record["phase"] = phase
     record.update(values)
     save(project, record)
+    timing.phase(phase)
 
 
 def record_error(project: Path, record: dict, message: str) -> None:

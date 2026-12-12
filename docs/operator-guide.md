@@ -88,9 +88,9 @@ package download. If the selected `python3` is older than 3.11, set
 Prepare the local files, then sign in to the subscription named in the profile:
 
 ```sh
-./bin/init-demo
 az version
 az login
+./bin/init-demo
 az account show --subscription YOUR_SUBSCRIPTION_UUID \
   --query '{name:name,id:id,state:state}' --output table
 ```
@@ -117,6 +117,14 @@ The signing key and certificate are generated in a private directory and
 published together. On macOS the generated key is stripped of inherited ACLs
 before publication. An existing signing directory with unrelated files but no
 identity must be inspected before setup can continue.
+
+In a terminal, `init-demo` runs the local `hashbox setup --profile dev` step.
+It proposes the selected subscription from Azure CLI and the public IPv4 seen
+by a direct HTTPS request, and writes either value only after confirmation.
+If discovery is unavailable or a value is declined, edit the profile or rerun
+`hashbox setup --profile dev`. A noninteractive initialization leaves the
+placeholders for an explicit later setup. Existing valid values are preserved;
+use `hashbox access sync --profile dev` to change an established SSH source.
 
 The Secure Boot key stays outside the checkout. Source files are uploaded
 to Azure; the archive filter rejects the configured key and common
@@ -158,7 +166,9 @@ also want your manual Azure CLI commands to default to this subscription.
 hashbox regions --profile dev
 ```
 
-`regions` is read-only. It scans the subscription's physical customer regions
+`regions` is read-only and only needs a valid subscription and VM sizes in the
+owner-only profile; SSH keys and `access.ssh_source` can be configured later.
+It scans the subscription's physical customer regions
 for the exact CVM and builder sizes in the profile, CVM capability, SKU
 restrictions, and remaining regional, VM-family and VM-count quotas. The table
 shows why a region is blocked and marks candidates `ready`; `--json` includes every
@@ -167,6 +177,41 @@ to select the faster builder on `run`; otherwise the scan uses the profile
 size. `HASHBOX_DEMO_BUILDER_SIZE` also selects a size for both commands
 unless a CLI flag is provided. Choose a `ready` region for `run --region`;
 the run repeats the check for its selected size before creating anything in Azure.
+
+### SSH source changes
+
+`run`, `resume`, `instance create`, `attestor status` and measurement export
+check the configured SSH `/32` against the public IP seen by direct HTTPS before
+using SSH. If the address differs, the CLI offers to sync it. Check that HTTPS
+and SSH use the same route, especially with a VPN or proxy. If they do not,
+set an explicit `/32` with `hashbox access sync --profile dev --ssh-source
+ADDRESS/32`. For a single run with a deliberate environment override, use
+`HASHBOX_DEMO_SSH_SOURCE_CIDR=ADDRESS/32`; this skips automatic IP discovery.
+
+`hashbox access sync --profile dev` first reads the saved runs and exact owned
+Azure NSGs, then shows each proposed change and asks for confirmation. It
+reconciles a retained deallocated builder under its claim and the verified CVMs
+in completed runs, checking each result. It writes the local profile last. If
+the command is interrupted, rerun it to reconcile its saved checkpoints; an
+unfinished run updates its own SSH rule when resumed. It will not change an
+unowned NSG or widen access to a range larger than one IPv4 address. The
+command needs permission to update NSG rules; it creates no new VM.
+
+The public IP can change while Azure creates the builder. The CLI checks it
+again immediately before the first builder SSH connection. If the check finds
+a change, the run stops and deallocates the builder. To recover the same run:
+
+```sh
+hashbox access sync --profile dev
+hashbox resume RUN_ID
+```
+
+For an unfinished run, `access sync` updates the profile; `resume` verifies
+ownership, starts the deallocated builder and updates its exact SSH rule before
+connecting. `resume` starts billable compute again. If SSH still times out while
+the HTTPS IP matches the profile, check whether VPN, proxy or local network
+policy sends or blocks TCP port 22 differently. Supply the actual SSH egress
+`/32` with `access sync --ssh-source ADDRESS/32` when it differs from HTTPS.
 
 `--region` overrides the profile's default for this run. The builder, staging
 Blob, Gallery and image version, and CVM all use the chosen region. The saved
@@ -196,6 +241,28 @@ takes precedence. The selection is saved so
 The displayed estimate covers only a cold Guix image build. D32s has one
 measured cold build; the D8ds range is an unmeasured extrapolation. Reusing
 a warm Guix store can be much faster. See the [sizing evidence](builder-sizing.md).
+
+### Operation timings
+
+Every `hashbox` command writes an owner-only journal in `.local/logs/` and
+prints its path on exit. Git ignores this directory. Each JSONL event has a UTC
+timestamp. Cloud operations record a fixed action name, completion status and
+elapsed seconds. The journal omits command arguments, environment variables,
+Azure responses and error text. It also records run phase transitions and the
+elapsed time since the prior phase. A finished `run` or `resume` records both
+total command time and run time starting after builder selection.
+
+```sh
+hashbox timings
+hashbox timings --limit 20
+```
+
+`Image/VHD` includes waiting for the detached builder job, VHD verification and
+other work in that stage. It is a wall-clock comparison, not an isolated kernel
+compile measurement. Interrupted runs keep a partial journal; a later `resume`
+gets a new journal. Compare cold runs using the same source and region and note
+whether the Guix store was reused. Existing processes started before this CLI
+change do not acquire a journal retroactively.
 
 `run` proposes a fresh CVM group and a name for its first instance.
 Use `--group NAME` and `--name NAME` to override them. It saves

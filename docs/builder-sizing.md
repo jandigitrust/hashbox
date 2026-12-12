@@ -66,6 +66,11 @@ run measured this duration. Its D32s estimate is **25–30 min**, based on
 one measured 24 min 20 s run. These numbers exclude builder provisioning,
 Attestor OCI, signing, Blob transfer, Gallery publication and CVM startup.
 Warm Guix store reuse can make the image stage much shorter.
+The CLI shows the D32s time guide after size selection and leaves the D8ds
+baseline pending its first cold measurement. It saves actual wall times in
+`.local/logs/`; `hashbox timings` summarizes completed and partial runs.
+The `Image/VHD` timing includes job polling and VHD validation, so use it for
+end-to-end builder-stage comparison rather than an exact Guix compile time.
 
 For any further size change, compare cold and warm runs with the same
 source revision in the same region. Record the three stage durations,

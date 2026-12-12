@@ -17,10 +17,11 @@ import tarfile
 import tempfile
 import time
 
-from hashbox.build.remote import RemoteSSH, pinned_host_key
+from hashbox.build.remote import RemoteError, RemoteSSH, pinned_host_key
 from hashbox.build.signing import certificate_identity, sign
-from hashbox.operation import state
-from hashbox.project.config import AzureProfile
+from hashbox.operation import state, timing
+from hashbox.project.config import AzureProfile, ConfigError
+from hashbox.project.setup import current_ssh_source
 from .cli import AzureCLI, power_codes
 from . import builder_claim
 from .errors import DemoError, _log, _require
@@ -143,13 +144,14 @@ def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
 def _tofu(root: Path, arguments: list[str], environment: dict[str, str], *, timeout: int) -> str:
     module = root / "infra/providers/azure/builder"
     command = ["tofu", f"-chdir={module}", *arguments]
-    try:
-        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise DemoError(f"OpenTofu {arguments[0]} did not complete: {type(error).__name__}") from error
-    if result.returncode:
-        raise DemoError(f"OpenTofu {arguments[0]} failed: {result.stderr[-700:] or result.stdout[-700:]}")
-    return result.stdout.strip()
+    with timing.operation("opentofu", arguments[0]):
+        try:
+            result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise DemoError(f"OpenTofu {arguments[0]} did not complete: {type(error).__name__}") from error
+        if result.returncode:
+            raise DemoError(f"OpenTofu {arguments[0]} failed: {result.stderr[-700:] or result.stdout[-700:]}")
+        return result.stdout.strip()
 
 
 def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
@@ -235,8 +237,30 @@ def _connect_builder(root: Path, profile: AzureProfile, azure: AzureCLI, record:
     ip = record["resources"]["builder_public_ip"]
     known_hosts = state.run_path(root, record["run_id"]) / "builder.known_hosts"
     pinned_host_key(azure, group, vm, ip, known_hosts)
+    if not os.environ.get("HASHBOX_DEMO_SSH_SOURCE_CIDR"):
+        try:
+            observed = current_ssh_source()
+        except ConfigError:
+            observed = None  # The earlier CLI admission still selected an explicit /32.
+        saved_source = record["resources"].get("builder_ssh_source_cidr", profile.ssh_source_cidr)
+        if observed and observed != saved_source:
+            raise DemoError(
+                f"operator IP changed before builder SSH; run 'hashbox access sync --profile {profile.name}' "
+                f"then 'hashbox resume {record['run_id']}'. If HTTPS and SSH use different exits, "
+                "choose the SSH /32 with access sync --ssh-source."
+            )
     remote = RemoteSSH(ip, profile.ssh_private_key, known_hosts)
-    remote.run(["true"], timeout=60)
+    try:
+        remote.run(["true"], timeout=60)
+    except RemoteError as error:
+        if "timed out" in str(error).lower():
+            raise DemoError(
+                f"builder SSH port 22 timed out; check the SSH egress route and owned NSG rule. "
+                f"Then run 'hashbox access sync --profile {profile.name}' and "
+                f"'hashbox resume {record['run_id']}'. If SSH exits through another IP, "
+                "pass --ssh-source ADDRESS/32 to access sync."
+            ) from error
+        raise
     return remote
 
 
@@ -679,31 +703,36 @@ def _sync_builder_owner_ssh_cidr(root: Path, record: dict, cidr: str) -> None:
             state.save(root, owner)
 
 
-def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
-    builder_claim.assert_held(azure, record)
+def _builder_ssh_cidr(azure: AzureCLI, record: dict) -> str:
+    """Read the exact owned NSG and its single expected SSH rule."""
     _group_readback(azure, record, "builder")
     name = record["resources"]["builder_vm_name"] + "-nsg"
     expected_id = (record["groups"]["builder"]["id"] +
                    "/providers/Microsoft.Network/networkSecurityGroups/" + name)
-    def observed_cidr() -> str:
-        observed = azure.json("network", "nsg", "show", "--resource-group",
-                              record["groups"]["builder"]["name"], "--name", name)
-        tags = observed.get("tags") or {}
-        _require(observed.get("id", "").casefold() == expected_id.casefold() and
-                 tags.get("hashbox_demo_run") == _owner(record) and
-                 tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
-        rules = observed.get("securityRules") or []
-        _require(len(rules) == 1 and rules[0].get("name") == "AllowOperatorSSH",
-                 "builder NSG has unexpected security rules")
-        rule = rules[0]
-        expected = {"priority": 100, "direction": "Inbound", "access": "Allow",
-                    "protocol": "Tcp", "sourcePortRange": "*",
-                    "destinationPortRange": "22", "destinationAddressPrefix": "*"}
-        _require(all(rule.get(key) == value for key, value in expected.items()),
-                 "builder SSH rule properties differ")
-        return rule.get("sourceAddressPrefix", "")
+    observed = azure.json("network", "nsg", "show", "--resource-group",
+                          record["groups"]["builder"]["name"], "--name", name)
+    tags = observed.get("tags") or {}
+    _require(observed.get("id", "").casefold() == expected_id.casefold() and
+             tags.get("hashbox_demo_run") == _owner(record) and
+             tags.get("hashbox_demo_role") == "builder", "builder NSG ownership differs")
+    rules = observed.get("securityRules") or []
+    _require(len(rules) == 1 and rules[0].get("name") == "AllowOperatorSSH",
+             "builder NSG has unexpected security rules")
+    rule = rules[0]
+    expected = {"priority": 100, "direction": "Inbound", "access": "Allow",
+                "protocol": "Tcp", "sourcePortRange": "*",
+                "destinationPortRange": "22", "destinationAddressPrefix": "*"}
+    _require(all(rule.get(key) == value for key, value in expected.items()),
+             "builder SSH rule properties differ")
+    return rule.get("sourceAddressPrefix", "")
 
-    current = observed_cidr()
+
+def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: str) -> None:
+    builder_claim.assert_held(azure, record)
+    current = _builder_ssh_cidr(azure, record)
+    name = record["resources"]["builder_vm_name"] + "-nsg"
+    expected_id = (record["groups"]["builder"]["id"] +
+                   "/providers/Microsoft.Network/networkSecurityGroups/" + name)
     pending = record.get("builder_ssh_rule_update") or {}
     if pending.get("status") == "submitted":
         _require(current == pending.get("to"),
@@ -730,7 +759,7 @@ def _refresh_builder_ssh_rule(root: Path, azure: AzureCLI, record: dict, cidr: s
                          "--name", "AllowOperatorSSH", "--source-address-prefixes", cidr, timeout=180)
     _require(updated.get("sourceAddressPrefix") == cidr and updated.get("provisioningState") == "Succeeded",
              "builder SSH rule update was not confirmed")
-    _require(observed_cidr() == cidr, "builder SSH rule update readback differs")
+    _require(_builder_ssh_cidr(azure, record) == cidr, "builder SSH rule update readback differs")
     record["builder_ssh_rule_update"]["status"] = "verified"
     record["resources"]["builder_ssh_source_cidr"] = cidr
     state.save(root, record)
@@ -805,6 +834,11 @@ def _wait_for_image_unit(root: Path, record: dict, remote: RemoteSSH) -> None:
 
 
 def _finish_existing_build(root: Path, record: dict, remote: RemoteSSH) -> None:
+    with timing.operation("builder", "image-and-vhd"):
+        _finish_existing_build_impl(root, record, remote)
+
+
+def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> None:
     """Use a verified VHD, or restart an interrupted build on the same builder."""
     if not record.get("builder_image_job"):
         _wait_for_existing_build(remote)

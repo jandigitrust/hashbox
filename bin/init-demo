@@ -156,5 +156,13 @@ else
 fi
 chmod 600 "$profile"
 
-printf 'Next: edit subscription_id and access.ssh_source in %s\n' "$profile"
-printf 'Then sign in with az login and run: hashbox regions --profile dev\n'
+if [ -t 0 ]; then
+    printf 'Checking the local profile interactively...\n'
+    if ! HASHBOX_PROJECT_ROOT="$project_dir" "$project_dir/bin/hashbox" setup --profile dev; then
+        printf 'Profile setup is incomplete. Run: hashbox setup --profile dev\n' >&2
+        exit 1
+    fi
+else
+    printf 'Next: run hashbox setup --profile dev in a terminal, or edit subscription_id and access.ssh_source in %s\n' "$profile"
+fi
+printf 'Then run: hashbox regions --profile dev\n'
