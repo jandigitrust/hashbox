@@ -49,16 +49,33 @@ class BuilderJobResumeTests(unittest.TestCase):
     def finish(self, saved, remote):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(builder.state, "save"), \
+                patch.object(builder.script_integrity, "check") as script_check, \
+                patch.object(builder, "_wait_for_existing_build"), \
                 patch.object(builder, "follow_image_log", return_value=nullcontext()), \
                 patch.object(builder, "_wait_for_image_unit") as wait, \
                 patch.object(builder, "_capture_attestor_image"):
+            self.script_check = script_check
             builder._finish_existing_build_impl(Path(directory), saved, remote)
         return wait
+
+    def test_before_first_image_job_can_restore_pinned_script(self):
+        saved = record()
+        saved["builder_image_job"] = None
+        saved["builder_resume_build_attempts"] = 0
+        self.finish(saved, Remote())
+        self.assertTrue(self.script_check.call_args.kwargs["may_restore"])
+
+    def test_missing_job_record_after_attempt_does_not_allow_restore(self):
+        saved = record()
+        saved["builder_image_job"] = None
+        self.finish(saved, Remote())
+        self.assertFalse(self.script_check.call_args.kwargs["may_restore"])
 
     def test_deallocated_job_starts_next_unit_once(self):
         saved = record()
         remote = Remote()
         wait = self.finish(saved, remote)
+        self.assertFalse(self.script_check.call_args.kwargs["may_restore"])
         self.assertEqual(saved["builder_image_job"]["unit"], UNIT_2)
         self.assertEqual(saved["builder_resume_build_attempts"], 2)
         self.assertEqual(saved["builder_image_job_history"][0]["unit"], UNIT_1)
@@ -71,6 +88,7 @@ class BuilderJobResumeTests(unittest.TestCase):
         saved = record()
         remote = Remote(unit_state="LoadState=loaded\nActiveState=active\nResult=success\n")
         self.finish(saved, remote)
+        self.assertFalse(self.script_check.call_args.kwargs["may_restore"])
         self.assertEqual(saved["builder_image_job"]["unit"], UNIT_1)
         self.assertFalse(any(call[:2] == ["sudo", "systemd-run"] for call in remote.calls))
 
@@ -88,6 +106,7 @@ class BuilderJobResumeTests(unittest.TestCase):
         remote = Remote(vhd="present")
         with self.assertRaisesRegex(DemoError, "incomplete VHD"):
             self.finish(saved, remote)
+        self.assertFalse(self.script_check.call_args.kwargs["may_restore"])
         self.assertFalse(any(call[:2] == ["sudo", "systemd-run"] for call in remote.calls))
 
     def test_deallocated_vm_is_recorded_before_start(self):

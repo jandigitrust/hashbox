@@ -52,7 +52,7 @@ class ReportedPanel(LogPanel):
 
 
 SAMPLE = {
-    "cpu_busy": 78, "io_wait": 2, "mem_total": 32 * 1024 ** 3,
+    "cpu_busy": 78, "cpu_cores": 8, "io_wait": 2, "mem_total": 32 * 1024 ** 3,
     "mem_used": 12 * 1024 ** 3, "disk_total": 250 * 1024 ** 3,
     "disk_free": 140 * 1024 ** 3, "disk_read": 5 * 1024 ** 2,
     "disk_write": 9 * 1024 ** 2,
@@ -86,6 +86,7 @@ class LiveLogTests(unittest.TestCase):
             exec(metrics._REMOTE_SAMPLE, {"__name__": "__main__"})
         sampled = json.loads(output.getvalue())
         self.assertAlmostEqual(sampled["cpu_busy"], 100 * 80 / 115)
+        self.assertEqual(sampled["cpu_cores"], os.sysconf("SC_NPROCESSORS_ONLN"))
         self.assertAlmostEqual(sampled["io_wait"], 100 * 5 / 115)
         self.assertEqual(sampled["disk_total"], 256 * 1024 ** 3)
         self.assertEqual(sampled["disk_free"], 128 * 1024 ** 3)
@@ -103,7 +104,7 @@ class LiveLogTests(unittest.TestCase):
         self.assertEqual(remote.run_bounded.call_args.kwargs,
                          {"max_output_bytes": 2048, "timeout": 15})
         first, second = snapshot.display()
-        self.assertIn("CPU 78% busy", first)
+        self.assertIn("CPU 78% (6.2/8 vCPU busy)", first)
         self.assertIn("RAM 12.0/32.0 GiB used", first)
         self.assertIn("140.0/250.0 GiB free", second)
         self.assertIn("R 5.0 W 9.0 MiB/s", second)
@@ -112,6 +113,12 @@ class LiveLogTests(unittest.TestCase):
         remote = unittest.mock.Mock()
         remote.run_bounded.return_value = json.dumps({**SAMPLE, "disk_free": SAMPLE["disk_total"] + 1})
         with self.assertRaisesRegex(ValueError, "outside expected range"):
+            metrics.collect(remote)
+
+    def test_invalid_vcpu_count_is_rejected(self):
+        remote = unittest.mock.Mock()
+        remote.run_bounded.return_value = json.dumps({**SAMPLE, "cpu_cores": 0})
+        with self.assertRaisesRegex(ValueError, "vCPU count"):
             metrics.collect(remote)
 
     def test_metric_failure_does_not_fail_journal_follow(self):
@@ -141,7 +148,7 @@ class LiveLogTests(unittest.TestCase):
             collect.assert_called_once_with(remote)
             self.assertEqual(panel.count, 1)
             shown = panel.stream.getvalue()
-            self.assertIn("CPU 78% busy", shown)
+            self.assertIn("CPU 78% (6.2/8 vCPU busy)", shown)
             self.assertIn("Guix disk 140.0/250.0 GiB free", shown)
             self.assertIn("MiB/s", shown)
 

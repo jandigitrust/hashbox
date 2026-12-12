@@ -41,6 +41,7 @@ disk_total = space.f_blocks * space.f_frsize
 disk_free = space.f_bavail * space.f_frsize
 result = {
     'cpu_busy': max(0, 100 * (total - sum(after_cpu[i] - before_cpu[i] for i in (1, 2, 3))) / total),
+    'cpu_cores': os.sysconf('SC_NPROCESSORS_ONLN'),
     'io_wait': max(0, 100 * (after_cpu[2] - before_cpu[2]) / total),
     'mem_total': memory['MemTotal'],
     'mem_used': memory['MemTotal'] - memory['MemAvailable'],
@@ -68,6 +69,7 @@ def _quantity(value: object, *, maximum: float | None = None) -> float:
 @dataclass(frozen=True)
 class BuilderMetrics:
     cpu_busy: float
+    cpu_cores: int
     io_wait: float
     mem_total: float
     mem_used: float
@@ -78,7 +80,8 @@ class BuilderMetrics:
 
     def display(self) -> tuple[str, str]:
         gib = 1024 ** 3
-        first = (f"CPU {self.cpu_busy:.0f}% busy | I/O wait {self.io_wait:.0f}% | "
+        first = (f"CPU {self.cpu_busy:.0f}% ({self.cpu_busy * self.cpu_cores / 100:.1f}/"
+                 f"{self.cpu_cores} vCPU busy) | I/O wait {self.io_wait:.0f}% | "
                  f"RAM {self.mem_used / gib:.1f}/{self.mem_total / gib:.1f} GiB used")
         used_pct = 100 * (1 - self.disk_free / self.disk_total)
         second = (f"Guix disk {self.disk_free / gib:.1f}/{self.disk_total / gib:.1f} GiB free "
@@ -104,8 +107,12 @@ def collect(remote: RemoteSSH) -> BuilderMetrics:
     disk_free = _quantity(value["disk_free"], maximum=disk_total)
     read = value.get("disk_read")
     write = value.get("disk_write")
+    cpu_cores = value.get("cpu_cores")
+    if isinstance(cpu_cores, bool) or not isinstance(cpu_cores, int) or not 1 <= cpu_cores <= 1024:
+        raise ValueError("invalid builder vCPU count")
     return BuilderMetrics(
         cpu_busy=_quantity(value["cpu_busy"], maximum=100),
+        cpu_cores=cpu_cores,
         io_wait=_quantity(value["io_wait"], maximum=100),
         mem_total=mem_total, mem_used=mem_used, disk_total=disk_total, disk_free=disk_free,
         disk_read=_quantity(read) if read is not None else None,
