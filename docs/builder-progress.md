@@ -15,6 +15,19 @@ removed from the view. The view does not claim a build percentage: Guix
 downloads, parallel compilation, kernel links and disk derivation do not
 provide a common measure of remaining work.
 
+While this panel is open, a separate read-only, pinned SSH command samples
+builder metrics once immediately and then every 30 seconds. Each sample spans
+one second and shows CPU busy and I/O wait percentages, used/total RAM from
+`MemAvailable`, and available/total space on the `/gnu/store` filesystem.
+Read and write rates from that filesystem's block-device counters are shown
+when available. The panel marks the age of the most recent sample; a failed
+sample shows `Builder metrics unavailable; retrying` and does not interrupt
+the image build. The command has bounded output and a 15-second timeout.
+There is no extra daemon or image-template change, so the CLI can display
+metrics for an already created builder after it reconnects. Metrics are
+diagnostic only; the exact unit result, VHD and checksum remain the completion
+checks. The values are not a benchmark or a guarantee of remaining time.
+
 New image jobs request Guix verbosity 3, which sends all build-log output to
 standard error, including kernel compile and link messages. This does not
 change a job already running. A warm store or substitute may have no local

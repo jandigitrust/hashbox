@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 import os
 from pathlib import Path
 import stat
@@ -14,6 +15,7 @@ from typing import Iterator
 from hashbox.operation import progress
 from hashbox.operation.log_panel import LogPanel
 
+from .metrics import POLL_INTERVAL, collect
 from .remote import RemoteSSH
 
 
@@ -46,6 +48,7 @@ def follow_image_log(remote: RemoteSSH, unit: str, path: Path) -> Iterator[None]
         return
     panel = LogPanel()
     failures: list[BaseException] = []
+    metrics_stop = threading.Event()
 
     def copy_log() -> None:
         try:
@@ -60,17 +63,33 @@ def follow_image_log(remote: RemoteSSH, unit: str, path: Path) -> Iterator[None]
             failures.append(error)
             panel.set_status("journal save failed; checking unit")
 
+    def copy_metrics() -> None:
+        while not metrics_stop.is_set():
+            try:
+                panel.set_metrics(collect(remote))
+            except Exception:
+                # Telemetry must never alter the image-job outcome.
+                panel.set_metrics(None)
+            if metrics_stop.wait(POLL_INTERVAL):
+                return
+
     print(f"Builder live log: {path}", file=sys.stderr, flush=True)
     try:
         with (progress.suspend() if panel.enabled else nullcontext()), panel:
             thread = threading.Thread(target=copy_log, daemon=True)
             thread.start()
+            metrics_thread = None
+            if panel.enabled:
+                context = copy_context()
+                metrics_thread = threading.Thread(target=context.run, args=(copy_metrics,), daemon=True)
+                metrics_thread.start()
             try:
                 yield
             except BaseException:
                 panel.set_status("unit readback failed")
                 raise
             finally:
+                metrics_stop.set()
                 if process.poll() is None:
                     process.terminate()
                 try:
@@ -79,9 +98,15 @@ def follow_image_log(remote: RemoteSSH, unit: str, path: Path) -> Iterator[None]
                     process.kill()
                     process.wait()
                 thread.join(timeout=5)
+                if metrics_thread is not None:
+                    metrics_thread.join(timeout=17)
                 if thread.is_alive():
                     panel.enabled = False
                     failures.append(RuntimeError("builder journal reader did not stop"))
+                if metrics_thread is not None and metrics_thread.is_alive():
+                    panel.enabled = False
+                    print("Builder metrics sampler is still stopping; unit readback is unaffected.",
+                          file=sys.stderr)
                 elif not failures and panel.status != "unit readback failed":
                     panel.set_status("unit readback settled")
     finally:
