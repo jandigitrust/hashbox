@@ -264,6 +264,26 @@ gets a new journal. Compare cold runs using the same source and region and note
 whether the Guix store was reused. Existing processes started before this CLI
 change do not acquire a journal retroactively.
 
+### Live progress
+
+In a terminal, cloud-facing commands show the current phase, active operation
+and elapsed time when an operation takes more than five seconds; the view then
+updates every 15 seconds. A count appears only when the CLI can confirm
+individual steps. For example, `cleanup` counts run-owned groups after Azure
+verifies each deletion or absence, and its final message says which groups
+were deleted now and which were already absent. There is no reliable overall
+percentage for a deployment or kernel build.
+
+While a detached builder image job runs, the CLI shows a small, updating view
+of its latest journal lines instead of printing the full build output in the
+terminal. It also appends the received stream to the owner-only
+`.local/demo-runs/RUN_ID/builder-live.log`, which Git ignores. Redirected output
+keeps the file but does not draw the terminal view. A disconnected SSH stream
+may leave a gap in this local log; `resume` attaches to the latest journal
+lines. The separate systemd unit readback and VHD checks determine whether the
+build succeeded. See [builder progress](builder-progress.md) for the display
+and reconnect limits.
+
 `run` proposes a fresh CVM group and a name for its first instance.
 Use `--group NAME` and `--name NAME` to override them. It saves
 selected names and exact resource IDs under `.local/demo-runs/RUN_ID/`

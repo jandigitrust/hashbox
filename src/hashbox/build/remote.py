@@ -48,6 +48,23 @@ class RemoteSSH:
             "-i", str(self.private_key),
         ]
 
+    def follow_journal(self, unit: str, *, from_start: bool) -> subprocess.Popen:
+        """Open a read-only, pinned SSH tail of one exact detached image unit."""
+        if re.fullmatch(r"hashbox-image-[0-9a-f]{16}-a[1-3]\.service", unit) is None:
+            raise RemoteError("invalid builder image journal unit")
+        arguments = ["journalctl", "--unit", unit, "--follow", "--no-pager",
+                     "--output=cat", "--lines=all" if from_start else "--lines=10"]
+        command = ["ssh", *self._options(), "-o", "ServerAliveInterval=30",
+                   "-o", "ServerAliveCountMax=2", f"{self.user}@{self.public_ip}",
+                   shlex.join(arguments)]
+        with timing.operation("ssh", "journal-follow-start"):
+            try:
+                return subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, bufsize=1)
+            except OSError as error:
+                raise RemoteError("could not start builder journal follow") from error
+
     @_timed("run")
     def run(self, arguments: list[str], *, timeout: int = 120, heartbeat: str | None = None) -> str:
         command = ["ssh", *self._options(), f"{self.user}@{self.public_ip}", shlex.join(arguments)]

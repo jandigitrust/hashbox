@@ -17,7 +17,7 @@ from typing import Any
 from hashbox.build.remote import RemoteSSH
 from hashbox.build.signing import certificate_identity
 from hashbox.build.source_archive import create as create_archive, sha256_file
-from hashbox.operation import state
+from hashbox.operation import progress, state
 from hashbox.project.config import load_azure_profile, load_region_profile
 from hashbox.source.attestor import advise as advise_attestor
 from .admission import _account_preflight, _absent_groups, _retail_vm_hourly, available_regions
@@ -711,6 +711,10 @@ def _cleanup_locked(root: Path, run_id: str) -> None:
     # Builder selection takes the same lock before recording a new borrower.
     with state.builder_pool_locked(root), state.locked(root, run_id):
         record = state.load(root, run_id)
+        roles = tuple(role for role in ("cvm", "image", "builder")
+                      if role != "builder" or not record.get("builder_owner_run_id"))
+        outcomes: list[tuple[str, str]] = []
+        progress.stage("checking ownership before cleanup", completed=0, total=len(roles))
         azure = AzureCLI(record["subscription_id"])
         account = azure.json("account", "show", timeout=60)
         _require(account.get("id", "").casefold() == record["subscription_id"].casefold(),
@@ -747,6 +751,8 @@ def _cleanup_locked(root: Path, run_id: str) -> None:
             if not azure.group_exists(group):
                 record["groups"][role]["deleted"] = True
                 state.save(root, record)
+                outcomes.append((role, "already absent"))
+                progress.stage(f"{role} group already absent", completed=len(outcomes), total=len(roles))
                 continue
             _group_readback(azure, record, role)
             if role == "cvm":
@@ -760,5 +766,9 @@ def _cleanup_locked(root: Path, run_id: str) -> None:
             _require(not azure.group_exists(group), f"{role} group still exists")
             record["groups"][role]["deleted"] = True
             state.save(root, record)
+            outcomes.append((role, "deleted now"))
+            progress.stage(f"{role} group deletion verified", completed=len(outcomes), total=len(roles))
         state.advance(root, record, "cleanup-complete")
-        _log(f"Run {run_id}: owned resource groups are absent.")
+        details = ", ".join(f"{role} {outcome}" for role, outcome in outcomes)
+        retained = ", borrowed builder retained" if record.get("builder_owner_run_id") else ""
+        _log(f"Run {run_id}: cleanup completed; {details}{retained}; owned groups verified absent.")

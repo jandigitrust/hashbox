@@ -19,6 +19,8 @@ import threading
 import time
 from typing import Iterator
 
+from . import progress
+
 
 _active: ContextVar["Journal | None"] = ContextVar("hashbox_timing", default=None)
 _LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
@@ -145,6 +147,7 @@ def phase(name: str) -> None:
     journal = current()
     if journal:
         journal.phase(name)
+    progress.stage(name)
 
 
 @contextmanager
@@ -158,7 +161,8 @@ def operation(provider: str, name: str) -> Iterator[None]:
     journal.write("operation", "start", provider=provider, name=name)
     status = "ok"
     try:
-        yield
+        with progress.activity(provider, name):
+            yield
     except BaseException:
         status = "failed"
         raise
