@@ -19,6 +19,7 @@ import time
 
 from hashbox.build.remote import RemoteError, RemoteSSH, pinned_host_key
 from hashbox.build.live_log import follow_image_log
+from hashbox.build import script_integrity
 from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile, ConfigError
@@ -872,6 +873,13 @@ def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> 
                            "then echo present; else echo absent; fi"], timeout=60)
     checksum = remote.run(["sh", "-c", f"if [ -e {base}.sha256 ] || [ -L {base}.sha256 ]; "
                            "then echo present; else echo absent; fi"], timeout=60)
+    job = record.get("builder_image_job")
+    # A previous attempt may have left Guix store outputs even if the VM was
+    # deallocated and the VHD is absent. Repair only before the first job.
+    may_restore = (presence == checksum == "absent" and job is None and
+                   int(record.get("builder_resume_build_attempts", 0)) == 0)
+    script_integrity.check(root, record, remote, workdir=workdir,
+                           may_restore=may_restore, announce=_log)
     if presence == "absent" and checksum == "absent":
         job = record.get("builder_image_job")
         if job and _restart_stopped_image_job(remote, record):
