@@ -6,6 +6,8 @@ import json
 import subprocess
 from typing import Any
 
+from hashbox.operation import timing
+
 
 class AzureError(RuntimeError):
     pass
@@ -22,15 +24,22 @@ class AzureCLI:
 
     def call(self, *arguments: str, timeout: int = 120) -> str:
         command = ["az", *arguments, "--subscription", self.subscription_id, "--only-show-errors", "--output", "json"]
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise AzureError(f"Azure command {arguments[:3]} did not complete: {type(error).__name__}") from error
-        if result.returncode:
-            # Azure CLI does not receive secrets on the command line in this flow.
-            detail = result.stderr.strip().splitlines()[-1:] or ["no detail"]
-            raise AzureError(f"Azure command {arguments[:3]} failed ({result.returncode}): {detail[0][:600]}")
-        return result.stdout
+        prefix = []
+        for part in arguments:
+            if part.startswith("-") or len(prefix) == 3:
+                break
+            prefix.append(part)
+        action = "-".join(prefix) or "other"
+        with timing.operation("azure-cli", action):
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise AzureError(f"Azure command {arguments[:3]} did not complete: {type(error).__name__}") from error
+            if result.returncode:
+                # Azure CLI does not receive secrets on the command line in this flow.
+                detail = result.stderr.strip().splitlines()[-1:] or ["no detail"]
+                raise AzureError(f"Azure command {arguments[:3]} failed ({result.returncode}): {detail[0][:600]}")
+            return result.stdout
 
     def json(self, *arguments: str, timeout: int = 120) -> Any:
         payload = self.call(*arguments, timeout=timeout)

@@ -14,31 +14,35 @@ import tempfile
 import urllib.request
 import uuid
 
+from hashbox.operation import timing
+
 from .config import ConfigError, _read_toml, _reject_extended_acl, profile_path
 
 
 def current_ssh_source() -> str:
     """Observe the direct HTTPS egress IP; the operator must confirm SSH routing."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open("https://api.ipify.org", timeout=5) as response:
-            address = ipaddress.IPv4Address(response.read(64).decode("ascii").strip())
-    except (OSError, UnicodeError, ValueError) as error:
-        raise ConfigError("cannot detect public IPv4; check your network or set "
-                          "access.ssh_source manually") from error
+    with timing.operation("network", "public-ip-check"):
+        try:
+            with opener.open("https://api.ipify.org", timeout=5) as response:
+                address = ipaddress.IPv4Address(response.read(64).decode("ascii").strip())
+        except (OSError, UnicodeError, ValueError) as error:
+            raise ConfigError("cannot detect public IPv4; check your network or set "
+                              "access.ssh_source manually") from error
     if not address.is_global:
         raise ConfigError("detected IPv4 is not public; set access.ssh_source manually")
     return f"{address}/32"
 
 
 def selected_subscription() -> str:
-    try:
-        result = subprocess.run(["az", "account", "show", "--query", "id", "--output", "tsv"],
-                                capture_output=True, text=True, check=True, timeout=15)
-        return str(uuid.UUID(result.stdout.strip()))
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        raise ConfigError("cannot read the selected Azure subscription; run az login "
-                          "or set subscription_id manually") from error
+    with timing.operation("azure-cli", "account-show"):
+        try:
+            result = subprocess.run(["az", "account", "show", "--query", "id", "--output", "tsv"],
+                                    capture_output=True, text=True, check=True, timeout=15)
+            return str(uuid.UUID(result.stdout.strip()))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            raise ConfigError("cannot read the selected Azure subscription; run az login "
+                              "or set subscription_id manually") from error
 
 
 def valid_ssh_source(value: object) -> bool:

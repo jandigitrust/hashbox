@@ -14,7 +14,7 @@ import subprocess
 import time
 
 from hashbox.build.remote import RemoteSSH
-from hashbox.operation import state
+from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile, load_azure_profile
 from .cli import AzureCLI, power_codes
 from .errors import DemoError, _log, _require
@@ -42,8 +42,9 @@ def _guest_host_key(azure: AzureCLI, group: str, vm: str, ip: str, output: Path)
         serial_path.chmod(0o600)
     _require(expected is not None, "CVM serial log did not publish one SSH host key")
     for attempt in range(30):
-        result = subprocess.run(["ssh-keyscan", "-T", "10", "-t", "ed25519", ip],
-                                capture_output=True, text=True, timeout=15)
+        with timing.operation("ssh", "host-key-scan"):
+            result = subprocess.run(["ssh-keyscan", "-T", "10", "-t", "ed25519", ip],
+                                    capture_output=True, text=True, timeout=15)
         lines = [line for line in result.stdout.splitlines() if line and not line.startswith("#")]
         keys = {" ".join(line.split()[1:3]) for line in lines if len(line.split()) >= 3}
         if expected in keys:

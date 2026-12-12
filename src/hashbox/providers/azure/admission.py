@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import replace
 import json
 import re
@@ -10,6 +11,7 @@ import sys
 from urllib.parse import quote, urlencode
 from urllib.request import urlopen
 
+from hashbox.operation import timing
 from hashbox.project.config import AzureProfile
 from .cli import AzureCLI
 from .errors import DemoError, _require
@@ -127,7 +129,8 @@ def available_regions(azure: AzureCLI, profile: AzureProfile) -> dict:
           file=sys.stderr, flush=True)
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        pending = {pool.submit(_region_capacity, azure, profile, location): location for location in locations}
+        pending = {pool.submit(copy_context().run, _region_capacity, azure, profile, location): location
+                   for location in locations}
         for index, future in enumerate(as_completed(pending), 1):
             location = pending[future]
             try:
@@ -173,11 +176,12 @@ def _retail_vm_hourly(profile: AzureProfile, sku: str) -> float:
         "priceType eq 'Consumption'",
     ))
     url = "https://prices.azure.com/api/retail/prices?" + urlencode({"$filter": query})
-    try:
-        with urlopen(url, timeout=30) as response:
-            items = json.load(response)["Items"]
-    except (OSError, KeyError, ValueError) as error:
-        raise DemoError("cannot establish current Azure retail VM price") from error
+    with timing.operation("azure-retail", "vm-price"):
+        try:
+            with urlopen(url, timeout=30) as response:
+                items = json.load(response)["Items"]
+        except (OSError, KeyError, ValueError) as error:
+            raise DemoError("cannot establish current Azure retail VM price") from error
     prices = {float(item["retailPrice"]) for item in items
               if item.get("serviceName") == "Virtual Machines"
               and item.get("unitOfMeasure") == "1 Hour"

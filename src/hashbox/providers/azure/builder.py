@@ -19,7 +19,7 @@ import time
 
 from hashbox.build.remote import RemoteSSH, pinned_host_key
 from hashbox.build.signing import certificate_identity, sign
-from hashbox.operation import state
+from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile
 from .cli import AzureCLI, power_codes
 from . import builder_claim
@@ -143,13 +143,14 @@ def _reusable_builder(azure: AzureCLI, origin: dict) -> bool:
 def _tofu(root: Path, arguments: list[str], environment: dict[str, str], *, timeout: int) -> str:
     module = root / "infra/providers/azure/builder"
     command = ["tofu", f"-chdir={module}", *arguments]
-    try:
-        result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise DemoError(f"OpenTofu {arguments[0]} did not complete: {type(error).__name__}") from error
-    if result.returncode:
-        raise DemoError(f"OpenTofu {arguments[0]} failed: {result.stderr[-700:] or result.stdout[-700:]}")
-    return result.stdout.strip()
+    with timing.operation("opentofu", arguments[0]):
+        try:
+            result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise DemoError(f"OpenTofu {arguments[0]} did not complete: {type(error).__name__}") from error
+        if result.returncode:
+            raise DemoError(f"OpenTofu {arguments[0]} failed: {result.stderr[-700:] or result.stdout[-700:]}")
+        return result.stdout.strip()
 
 
 def _builder_apply(root: Path, profile: AzureProfile, record: dict) -> None:
@@ -810,6 +811,11 @@ def _wait_for_image_unit(root: Path, record: dict, remote: RemoteSSH) -> None:
 
 
 def _finish_existing_build(root: Path, record: dict, remote: RemoteSSH) -> None:
+    with timing.operation("builder", "image-and-vhd"):
+        _finish_existing_build_impl(root, record, remote)
+
+
+def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> None:
     """Use a verified VHD, or restart an interrupted build on the same builder."""
     if not record.get("builder_image_job"):
         _wait_for_existing_build(remote)

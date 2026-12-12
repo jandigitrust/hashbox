@@ -26,13 +26,14 @@ class BuilderSizeCLITests(unittest.TestCase):
     def run_cli(self, arguments, stdin, environment=None):
         output = io.StringIO()
         errors = io.StringIO()
-        with patch.dict(os.environ, environment or {}, clear=True), \
-                patch.object(cli, "repository_root", return_value=Path("/test")), \
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, environment or {}, clear=True), \
+                patch.object(cli, "repository_root", return_value=Path(directory)), \
                 patch.object(cli, "_ensure_ssh_source"), \
                 patch.object(cli.demo, "run") as run, \
                 patch.object(cli.sys, "stdin", stdin), \
                 redirect_stdout(output), redirect_stderr(errors):
-            result = cli.main(arguments, project_root=Path("/test"))
+            result = cli.main(arguments, project_root=Path(directory))
         return result, run, output.getvalue(), errors.getvalue()
 
     def test_enter_selects_small_builder_before_run(self):
@@ -40,14 +41,15 @@ class BuilderSizeCLITests(unittest.TestCase):
             ["run", "--profile", "dev"], TerminalInput("\n"))
         self.assertEqual(result, 0)
         self.assertEqual(run.call_args.kwargs["builder_size"], cli.SMALL_BUILDER)
-        self.assertIn("rough extrapolation", output)
+        self.assertIn("pending the first cold D8ds measurement", output)
+        self.assertNotIn("rough extrapolation", output)
 
     def test_second_option_selects_measured_fast_builder(self):
         result, run, output, _ = self.run_cli(
             ["run", "--profile", "dev"], TerminalInput("2\n"))
         self.assertEqual(result, 0)
         self.assertEqual(run.call_args.kwargs["builder_size"], cli.FAST_BUILDER)
-        self.assertIn("24 min 20 s", output)
+        self.assertIn("25–30 min", output)
 
     def test_explicit_size_does_not_prompt(self):
         result, run, output, _ = self.run_cli(
@@ -55,7 +57,7 @@ class BuilderSizeCLITests(unittest.TestCase):
             TerminalInput(""))
         self.assertEqual(result, 0)
         self.assertEqual(run.call_args.kwargs["builder_size"], "Standard_D16s_v5")
-        self.assertIn("no measured estimate", output)
+        self.assertIn("no time guide", output)
 
     def test_piped_confirmation_selects_small_builder(self):
         result, run, output, _ = self.run_cli(

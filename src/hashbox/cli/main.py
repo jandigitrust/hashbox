@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from hashbox.operation import state
+from hashbox.operation import state, timing
 from hashbox.project.config import ConfigError, VM_SIZE, load_azure_profile
 from hashbox.project.root import repository_root
 from hashbox.project.setup import configure, current_ssh_source
@@ -32,19 +32,19 @@ def _builder_size_argument(value: str) -> str:
 def _build_time_estimate(size: str) -> str:
     """Describe the cold Guix image stage, not the full Azure demo."""
     if size == SMALL_BUILDER:
-        return "about 40–70 min (rough extrapolation; no cold D8 measurement)"
+        return "pending the first cold D8ds measurement"
     if size == FAST_BUILDER:
-        return "about 25–30 min (one cold run measured 24 min 20 s)"
-    return "no measured estimate for this SKU"
+        return "about 25–30 min"
+    return "no time guide for this size"
 
 
 def _select_builder_size(requested: str | None) -> str:
     """Choose a builder before any Azure effects, using the small size by default."""
     selected = requested or os.environ.get("HASHBOX_DEMO_BUILDER_SIZE")
     if selected is None:
-        print("Estimated cold Guix image build time (excludes VM setup and signing):")
-        print(f"  1. {SMALL_BUILDER}: {_build_time_estimate(SMALL_BUILDER)} [default]")
-        print(f"  2. {FAST_BUILDER}: {_build_time_estimate(FAST_BUILDER)}")
+        print("Choose a builder size:")
+        print(f"  1. {SMALL_BUILDER} [default]")
+        print(f"  2. {FAST_BUILDER}")
         while True:
             print("Builder size [1]: ", end="", flush=True)
             answer = sys.stdin.readline()
@@ -60,7 +60,9 @@ def _select_builder_size(requested: str | None) -> str:
             print("Choose 1 or 2, or pass an Azure SKU with --builder-size.")
     if VM_SIZE.fullmatch(selected) is None:
         raise ValueError("builder size must be an Azure Standard_* VM SKU")
-    print(f"Builder: {selected}. Estimated cold Guix image build: {_build_time_estimate(selected)}.")
+    print(f"Builder: {selected}")
+    print(f"Cold Guix image time guide: {_build_time_estimate(selected)}. "
+          "This excludes VM setup and signing; see docs/builder-sizing.md.")
     return selected
 
 
@@ -106,6 +108,8 @@ def _parser() -> argparse.ArgumentParser:
     regions.add_argument("--json", action="store_true", help="include every scanned region as JSON")
     list_command = commands.add_parser("list", help="count CVMs in locally recorded HashBox groups")
     list_command.add_argument("--json", action="store_true")
+    timings = commands.add_parser("timings", help="show recent local command and builder-stage durations")
+    timings.add_argument("--limit", type=int, default=10, help="number of recent commands; default: 10")
     run = commands.add_parser(
         "run", help="create fresh groups and run the full builder-to-CVM path",
         description="Requires .local/profiles/NAME.toml and Azure CLI access to its subscription.",
@@ -175,108 +179,135 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
         return 2
     try:
         root = repository_root(project_root or Path.cwd())
-        if args.command == "setup":
-            configure(root, args.profile)
-        elif args.command == "access":
-            access.sync(root, args.profile, source=args.ssh_source, yes=args.yes)
-        elif args.command == "regions":
-            report = demo.regions(root, args.profile, args.builder_size)
-            if args.json:
-                print(json.dumps(report, indent=2, sort_keys=True))
-            else:
-                shown = [row for row in report["regions"] if row["status"] != "cvm-sku-absent"]
-                print(f"Scanned {report['scanned_regions']} regions; {len(shown)} advertise {report['cvm_size']}.")
-                print(f"{'Region':<22} {'CVM free/need':<15} {'Builder free/need':<19} {'Total free/need':<17} Result")
-                for row in shown:
-                    cvm = "-" if row.get("cvm_free") is None else f"{row['cvm_free']}/{row['cvm_cores']}"
-                    builder = ("-" if row.get("builder_free") is None or row.get("builder_cores") is None
-                               else f"{row['builder_free']}/{row['builder_cores']}")
-                    total_need = max(row.get("cvm_cores") or 0, row.get("builder_cores") or 0)
-                    total = "-" if row.get("regional_free") is None else f"{row['regional_free']}/{total_need}"
-                    result = row["status"] + (f": {row['error']}" if row.get("error") else "")
-                    print(f"{row['region']:<22} {cvm:<15} {builder:<19} {total:<17} {result}")
-                print(f"Ready: {sum(row['status'] == 'ready' for row in report['regions'])} regions.")
-                print(f"Choose a ready region: hashbox run --profile {args.profile} --region REGION")
-                print("Builder, staging Blob, Gallery and CVM use that region. Quota does not guarantee capacity.")
-            if any(row["status"] == "read-error" for row in report["regions"]):
-                print("Some region reads failed; the scan is incomplete.", file=sys.stderr)
-                return 1
-        elif args.command == "list":
-            report = demo.list_runs(root)
-            if args.json:
-                print(json.dumps(report, indent=2, sort_keys=True))
-            else:
-                print(f"{'Run':<18} {'Region':<16} {'Instances':<10} {'CVM group':<44} Status")
-                for row in report["runs"]:
-                    count = "?" if row["instance_count"] is None else str(row["instance_count"])
-                    print(f"{row['run_id']:<18} {row['region']:<16} {count:<10} "
-                          f"{row['group']:<44} {row['group_status']}")
-                print(f"Owned CVM groups: {sum(row['group_status'] == 'owned-present' for row in report['runs'])}; "
-                      f"visible instances: {report['reachable_instance_count']}")
-                if report["unreachable_run_count"]:
-                    print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
-        elif args.command == "run":
-            _ensure_ssh_source(root, args.profile)
-            builder_size = _select_builder_size(args.builder_size)
-            demo.run(root, args.profile, args.region, args.group, args.name,
-                     args.delete_builder, args.fresh_builder, args.builder_group,
-                     builder_size=builder_size)
-        elif args.command == "resume":
-            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
-            demo.resume(root, args.run_id)
-        elif args.command == "status":
-            print(json.dumps(demo.status(root, args.run_id), indent=2, sort_keys=True))
-        elif args.command == "instance":
-            if args.instance_command == "list":
-                report = demo.list_instances(root, args.run_id)
-                if args.json:
-                    print(json.dumps(report, indent=2, sort_keys=True))
-                else:
-                    print(f"Group: {report['group']} ({report['group_status']})")
-                    print(f"HashBox instances: {report['count']}")
-                    for row in report["instances"]:
-                        print(f"  {row['name']:<30} {row['power'] or '-':<16} "
-                              f"{row['address'] or '-':<16} {row['record_status']}")
-                    if report.get("foreign_vm_count"):
-                        print(f"Other VMs in group: {report['foreign_vm_count']}")
-            elif args.instance_command == "create":
-                _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
-                demo.create_instance(root, args.run_id, args.name)
-            elif args.instance_command == "delete":
-                demo.delete_instance(root, args.run_id, args.name)
-            else:
-                parser.print_help()
-                return 2
-        elif args.command == "group":
-            if args.group_command == "delete":
-                demo.delete_cvm_group(root, args.run_id)
-            else:
-                parser.print_help()
-                return 2
-        elif args.command == "cleanup":
-            demo.cleanup(root, args.run_id)
-        elif args.command == "measurements":
-            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
-            print(json.dumps(measurements.export(root, args.run_id, args.output, args.name), sort_keys=True))
-        elif args.command == "attestor":
-            if args.attestor_command == "check":
-                value = attestor.pin(root)
-                print(f"Pinned Attestor {value['version']}: {value['commit']}")
-                attestor.advise(root, operation="Attestor build")
-            elif args.attestor_command == "upgrade":
-                before = attestor.pin(root)
-                after = attestor.upgrade(root)
-                print(f"Attestor {after['version']}: {after['commit']}")
-                if before['commit'] != after['commit']:
-                    print("Build the new OCI image with: hashbox attestor build")
-                    print("New image builds use the updated pin; existing Gallery images stay unchanged.")
-            elif args.attestor_command == "status":
-                _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
-                print(json.dumps(demo.attestor_status(root, args.run_id, args.name), indent=2, sort_keys=True))
-            elif args.attestor_command == "build":
-                attestor.advise(root, operation="Attestor OCI build")
-                print(json.dumps(attestor.build(root, fetch_only=args.fetch_only), indent=2, sort_keys=True))
-        return 0
+        with timing.command(root, args.command, run_id=getattr(args, "run_id", None)) as journal:
+            result = _execute(args, root, parser, journal)
+            if result:
+                journal.mark_failed()
+            return result
     except (Exception, KeyboardInterrupt) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _execute(args: argparse.Namespace, root: Path, parser: argparse.ArgumentParser,
+             journal: timing.Journal) -> int:
+    if args.command == "setup":
+        configure(root, args.profile)
+    elif args.command == "access":
+        access.sync(root, args.profile, source=args.ssh_source, yes=args.yes)
+    elif args.command == "regions":
+        report = demo.regions(root, args.profile, args.builder_size)
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            shown = [row for row in report["regions"] if row["status"] != "cvm-sku-absent"]
+            print(f"Scanned {report['scanned_regions']} regions; {len(shown)} advertise {report['cvm_size']}.")
+            print(f"{'Region':<22} {'CVM free/need':<15} {'Builder free/need':<19} {'Total free/need':<17} Result")
+            for row in shown:
+                cvm = "-" if row.get("cvm_free") is None else f"{row['cvm_free']}/{row['cvm_cores']}"
+                builder = ("-" if row.get("builder_free") is None or row.get("builder_cores") is None
+                           else f"{row['builder_free']}/{row['builder_cores']}")
+                total_need = max(row.get("cvm_cores") or 0, row.get("builder_cores") or 0)
+                total = "-" if row.get("regional_free") is None else f"{row['regional_free']}/{total_need}"
+                result = row["status"] + (f": {row['error']}" if row.get("error") else "")
+                print(f"{row['region']:<22} {cvm:<15} {builder:<19} {total:<17} {result}")
+            print(f"Ready: {sum(row['status'] == 'ready' for row in report['regions'])} regions.")
+            print(f"Choose a ready region: hashbox run --profile {args.profile} --region REGION")
+            print("Builder, staging Blob, Gallery and CVM use that region. Quota does not guarantee capacity.")
+        if any(row["status"] == "read-error" for row in report["regions"]):
+            print("Some region reads failed; the scan is incomplete.", file=sys.stderr)
+            return 1
+    elif args.command == "list":
+        report = demo.list_runs(root)
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(f"{'Run':<18} {'Region':<16} {'Instances':<10} {'CVM group':<44} Status")
+            for row in report["runs"]:
+                count = "?" if row["instance_count"] is None else str(row["instance_count"])
+                print(f"{row['run_id']:<18} {row['region']:<16} {count:<10} "
+                      f"{row['group']:<44} {row['group_status']}")
+            print(f"Owned CVM groups: {sum(row['group_status'] == 'owned-present' for row in report['runs'])}; "
+                  f"visible instances: {report['reachable_instance_count']}")
+            if report["unreachable_run_count"]:
+                print(f"{report['unreachable_run_count']} run(s) could not be read; total may be higher.")
+    elif args.command == "timings":
+        if not 1 <= args.limit <= 100:
+            raise ValueError("timing limit must be between 1 and 100")
+        rows = timing.summaries(root, limit=args.limit, exclude=journal.path)
+        if not rows:
+            print("No recorded commands yet.")
+        else:
+            print(f"{'Started (UTC)':<29} {'Command':<10} {'Run':<18} {'Builder':<19} "
+                  f"{'Elapsed':<10} {'Image/VHD':<10} Status")
+            for row in rows:
+                elapsed = "-" if row["run_seconds"] is None else f"{row['run_seconds'] / 60:.1f}m"
+                image = "-" if row["image_seconds"] is None else f"{row['image_seconds'] / 60:.1f}m"
+                print(f"{row['started']:<29} {row['command']:<10} {row['run_id']:<18} "
+                      f"{row['builder_size']:<19} {elapsed:<10} {image:<10} {row['status']}")
+    elif args.command == "run":
+        _ensure_ssh_source(root, args.profile)
+        builder_size = _select_builder_size(args.builder_size)
+        journal.start_run(builder_size=builder_size, region=args.region)
+        demo.run(root, args.profile, args.region, args.group, args.name,
+                 args.delete_builder, args.fresh_builder, args.builder_group,
+                 builder_size=builder_size)
+    elif args.command == "resume":
+        record = state.load(root, args.run_id)
+        _ensure_ssh_source(root, record["profile"])
+        journal.start_run(builder_size=record.get("resources", {}).get("builder_size", "unknown"),
+                          region=record.get("location"))
+        demo.resume(root, args.run_id)
+    elif args.command == "status":
+        print(json.dumps(demo.status(root, args.run_id), indent=2, sort_keys=True))
+    elif args.command == "instance":
+        if args.instance_command == "list":
+            report = demo.list_instances(root, args.run_id)
+            if args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                print(f"Group: {report['group']} ({report['group_status']})")
+                print(f"HashBox instances: {report['count']}")
+                for row in report["instances"]:
+                    print(f"  {row['name']:<30} {row['power'] or '-':<16} "
+                          f"{row['address'] or '-':<16} {row['record_status']}")
+                if report.get("foreign_vm_count"):
+                    print(f"Other VMs in group: {report['foreign_vm_count']}")
+        elif args.instance_command == "create":
+            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
+            demo.create_instance(root, args.run_id, args.name)
+        elif args.instance_command == "delete":
+            demo.delete_instance(root, args.run_id, args.name)
+        else:
+            parser.print_help()
+            return 2
+    elif args.command == "group":
+        if args.group_command == "delete":
+            demo.delete_cvm_group(root, args.run_id)
+        else:
+            parser.print_help()
+            return 2
+    elif args.command == "cleanup":
+        demo.cleanup(root, args.run_id)
+    elif args.command == "measurements":
+        _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
+        print(json.dumps(measurements.export(root, args.run_id, args.output, args.name), sort_keys=True))
+    elif args.command == "attestor":
+        if args.attestor_command == "check":
+            value = attestor.pin(root)
+            print(f"Pinned Attestor {value['version']}: {value['commit']}")
+            attestor.advise(root, operation="Attestor build")
+        elif args.attestor_command == "upgrade":
+            before = attestor.pin(root)
+            after = attestor.upgrade(root)
+            print(f"Attestor {after['version']}: {after['commit']}")
+            if before['commit'] != after['commit']:
+                print("Build the new OCI image with: hashbox attestor build")
+                print("New image builds use the updated pin; existing Gallery images stay unchanged.")
+        elif args.attestor_command == "status":
+            _ensure_ssh_source(root, state.load(root, args.run_id)["profile"])
+            print(json.dumps(demo.attestor_status(root, args.run_id, args.name), indent=2, sort_keys=True))
+        elif args.attestor_command == "build":
+            attestor.advise(root, operation="Attestor OCI build")
+            print(json.dumps(attestor.build(root, fetch_only=args.fetch_only), indent=2, sort_keys=True))
+    return 0

@@ -226,6 +226,28 @@ The displayed estimate covers only a cold Guix image build. D32s has one
 measured cold build; the D8ds range is an unmeasured extrapolation. Reusing
 a warm Guix store can be much faster. See the [sizing evidence](builder-sizing.md).
 
+### Operation timings
+
+Every `hashbox` command writes an owner-only journal in `.local/logs/` and
+prints its path on exit. Git ignores this directory. Each JSONL event has a UTC
+timestamp. Cloud operations record a fixed action name, completion status and
+elapsed seconds. The journal omits command arguments, environment variables,
+Azure responses and error text. It also records run phase transitions and the
+elapsed time since the prior phase. A finished `run` or `resume` records both
+total command time and run time starting after builder selection.
+
+```sh
+hashbox timings
+hashbox timings --limit 20
+```
+
+`Image/VHD` includes waiting for the detached builder job, VHD verification and
+other work in that stage. It is a wall-clock comparison, not an isolated kernel
+compile measurement. Interrupted runs keep a partial journal; a later `resume`
+gets a new journal. Compare cold runs using the same source and region and note
+whether the Guix store was reused. Existing processes started before this CLI
+change do not acquire a journal retroactively.
+
 `run` proposes a fresh CVM group and a name for its first instance.
 Use `--group NAME` and `--name NAME` to override them. It saves
 selected names and exact resource IDs under `.local/demo-runs/RUN_ID/`

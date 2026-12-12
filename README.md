@@ -59,10 +59,17 @@ hashbox run --profile dev --region REGION
 ```
 
 `run` asks for a builder size, with `Standard_D8ds_v5` selected by
-Enter; `--builder-size` selects one without a prompt. The displayed time
-covers only the cold Guix image stage; the small builder's estimate is
-unmeasured. See [builder sizing](docs/builder-sizing.md). Save the printed
-run ID.
+Enter; `--builder-size` selects one without a prompt. After selection, the CLI
+shows a cold Guix image time guide where measured. The small builder is awaiting
+its first cold timing; see [builder sizing](docs/builder-sizing.md). Save the
+printed run ID.
+
+Each CLI invocation writes an owner-only JSONL journal under `.local/logs/`
+(ignored by Git). It records cloud operation names, outcomes and elapsed times,
+run phases, and total duration without command arguments or response bodies.
+The completed journal path is printed by the CLI. Use `hashbox timings` to see
+recent run durations and the builder image/VHD stage; see the
+[operator guide](docs/operator-guide.md#operation-timings).
 
 Before SSH work, the CLI compares the profile's `/32` with the observed public
 IP and offers to sync the profile and exact owned Azure SSH rules if it changed.

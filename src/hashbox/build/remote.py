@@ -12,6 +12,17 @@ import selectors
 import subprocess
 import time
 
+from hashbox.operation import timing
+
+
+def _timed(name):
+    def decorate(method):
+        def wrapped(self, *args, **kwargs):
+            with timing.operation("ssh", name):
+                return method(self, *args, **kwargs)
+        return wrapped
+    return decorate
+
 
 class RemoteError(RuntimeError):
     pass
@@ -37,6 +48,7 @@ class RemoteSSH:
             "-i", str(self.private_key),
         ]
 
+    @_timed("run")
     def run(self, arguments: list[str], *, timeout: int = 120, heartbeat: str | None = None) -> str:
         command = ["ssh", *self._options(), f"{self.user}@{self.public_ip}", shlex.join(arguments)]
         try:
@@ -68,8 +80,10 @@ class RemoteSSH:
     def run_logged(self, step: str, command: str, *, timeout: int) -> None:
         log = f"/home/{self.user}/{step}.log"
         script = f"{command} > {log} 2>&1; code=$?; tail -n 30 {log}; exit $code"
-        self.run(["sh", "-c", script], timeout=timeout, heartbeat=step)
+        with timing.operation("ssh-step", step):
+            self.run(["sh", "-c", script], timeout=timeout, heartbeat=step)
 
+    @_timed("run-bounded")
     def run_bounded(self, arguments: list[str], *, max_output_bytes: int, timeout: int) -> str:
         """Read bounded UTF-8 output without exposing remote bodies on failure.
 
@@ -122,6 +136,7 @@ class RemoteSSH:
             process.stdout.close()
             process.stderr.close()
 
+    @_timed("upload")
     def upload(self, source: Path, remote_name: str, *, timeout: int = 180) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", remote_name):
             raise RemoteError("invalid remote source name")
@@ -136,6 +151,7 @@ class RemoteSSH:
         if result.returncode:
             raise RemoteError(f"remote upload failed: {result.stderr[-700:]}")
 
+    @_timed("transfer")
     def transfer(self, source: Path, destination: str, *, timeout: int = 180) -> None:
         """Upload one named file through the pinned SSH connection."""
         if (not re.fullmatch(rf"/home/{self.user}/[A-Za-z0-9_./-]+", destination) or
@@ -150,6 +166,7 @@ class RemoteSSH:
         if result.returncode:
             raise RemoteError(f"remote file transfer failed: {result.stderr[-700:]}")
 
+    @_timed("download-bounded")
     def download_bounded(self, source: str, destination: Path, *, maximum: int,
                          timeout: int = 300) -> None:
         """Stop reading and remove the partial file if the SSH peer exceeds the byte bound."""
