@@ -1,7 +1,7 @@
 """Explicit builder reuse must validate Azure metadata before any cloud mutation."""
 
 import copy
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, redirect_stdout
 import hashlib
 import io
 import json
@@ -269,10 +269,13 @@ class BuilderReuseTests(unittest.TestCase):
             record = self.borrower(root)
             azure.data["vm"]["tags"][builder_claim.TAG] = "2" * 16
             state.advance(root, record, "builder-reuse-start-submitted")
-            with patch.object(demo, "AzureCLI", return_value=azure):
+            output = io.StringIO()
+            with patch.object(demo, "AzureCLI", return_value=azure), redirect_stdout(output):
                 demo.cleanup(root, record["run_id"])
             self.assertFalse(azure.actions)
             self.assertTrue(state.load(root, record["run_id"])["groups"]["builder"]["borrow_released"])
+            self.assertIn("cleanup completed", output.getvalue())
+            self.assertIn("borrowed builder retained", output.getvalue())
 
     def borrower(self, root):
         candidate = builder._builder_from_group(ReadOnlyAzure(self.data), self.profile, self.group)

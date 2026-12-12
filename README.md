@@ -71,6 +71,10 @@ The completed journal path is printed by the CLI. Use `hashbox timings` to see
 recent run durations and the builder image/VHD stage; see the
 [operator guide](docs/operator-guide.md#operation-timings).
 
+Cloud commands show elapsed progress in a terminal. During the image build,
+the latest builder lines appear in a bounded view and the received stream is
+saved under the ignored `.local/` directory. See [builder progress](docs/builder-progress.md).
+
 Before SSH work, the CLI compares the profile's `/32` with the observed public
 IP and offers to sync the profile and exact owned Azure SSH rules if it changed.
 Use `hashbox access sync --profile dev` to do this separately for retained

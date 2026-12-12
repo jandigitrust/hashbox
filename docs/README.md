@@ -8,6 +8,7 @@ with the installed `hashbox` command.
 | --- | --- |
 | Install and operate the demo | [Operator guide](operator-guide.md) |
 | Reuse an existing Azure builder | [Retained builder reuse](builder-reuse.md) |
+| Follow a builder build and understand progress limits | [Builder progress](builder-progress.md) |
 | Resume or clean up an interrupted run | [Run recovery](recovery.md) |
 | Check the managed guest collector | [Managed Attestor](attestor.md) |
 | Export unappraised measurements and publish references | [Measurement export](measurements.md) |

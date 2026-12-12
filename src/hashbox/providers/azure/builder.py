@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from hashbox.build.remote import RemoteError, RemoteSSH, pinned_host_key
+from hashbox.build.live_log import follow_image_log
 from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile, ConfigError
@@ -867,7 +868,9 @@ def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> 
             except Exception:
                 # The reply may have been lost after systemd accepted the exact unit.
                 _log("Detached image-job reply was uncertain; reading back the exact unit...")
-        _wait_for_image_unit(root, record, remote)
+        with follow_image_log(remote, record["builder_image_job"]["unit"],
+                              state.run_path(root, record["run_id"]) / "builder-live.log"):
+            _wait_for_image_unit(root, record, remote)
     else:
         _require(presence == "present" and checksum == "present",
                  "incomplete VHD or checksum is retained on the builder; refusing overwrite")

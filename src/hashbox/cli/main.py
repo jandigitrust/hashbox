@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from hashbox.operation import state, timing
+from hashbox.operation import progress, state, timing
 from hashbox.project.config import ConfigError, VM_SIZE, load_azure_profile
 from hashbox.project.root import repository_root
 from hashbox.project.setup import configure, current_ssh_source
@@ -47,7 +47,8 @@ def _select_builder_size(requested: str | None) -> str:
         print(f"  2. {FAST_BUILDER}")
         while True:
             print("Builder size [1]: ", end="", flush=True)
-            answer = sys.stdin.readline()
+            with progress.suspend():
+                answer = sys.stdin.readline()
             if not answer:
                 raise ValueError("builder size selection ended; pass --builder-size to run without a prompt")
             choice = answer.strip()
@@ -75,14 +76,22 @@ def _ensure_ssh_source(root: Path, name: str) -> None:
         observed = current_ssh_source()
     except ConfigError as error:
         print(f"IP discovery unavailable: {error}.", file=sys.stderr)
-        if sys.stdin.isatty() and input(f"Continue with configured {profile.ssh_source_cidr}? [y/N] ").strip().lower() in {"y", "yes"}:
+        with progress.suspend():
+            accepted = (sys.stdin.isatty() and
+                        input(f"Continue with configured {profile.ssh_source_cidr}? [y/N] ").strip().lower()
+                        in {"y", "yes"})
+        if accepted:
             return
         raise ConfigError(f"{error}; use HASHBOX_DEMO_SSH_SOURCE_CIDR to select an "
                           "explicit SSH /32 if HTTPS and SSH use different routes") from error
     if observed == profile.ssh_source_cidr:
         return
     print(f"Configured SSH source {profile.ssh_source_cidr} differs from observed {observed}.")
-    if not sys.stdin.isatty() or input("Sync the profile and owned Azure SSH rules? [y/N] ").strip().lower() not in {"y", "yes"}:
+    with progress.suspend():
+        accepted = (sys.stdin.isatty() and
+                    input("Sync the profile and owned Azure SSH rules? [y/N] ").strip().lower()
+                    in {"y", "yes"})
+    if not accepted:
         raise ConfigError(f"run 'hashbox access sync --profile {name}' before using SSH")
     access.sync(root, name, source=observed, yes=True)
 
@@ -180,13 +189,28 @@ def main(argv: Sequence[str] | None = None, *, project_root: Path | None = None)
     try:
         root = repository_root(project_root or Path.cwd())
         with timing.command(root, args.command, run_id=getattr(args, "run_id", None)) as journal:
-            result = _execute(args, root, parser, journal)
+            if _cloud_progress(args):
+                subcommand = getattr(args, f"{args.command}_command", None)
+                label = f"HashBox {args.command}" + (f" {subcommand}" if subcommand else "")
+                with progress.Progress(label) as view:
+                    result = _execute(args, root, parser, journal)
+                    view.result(result)
+            else:
+                result = _execute(args, root, parser, journal)
             if result:
                 journal.mark_failed()
             return result
     except (Exception, KeyboardInterrupt) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _cloud_progress(args: argparse.Namespace) -> bool:
+    if args.command in {"setup", "timings"}:
+        return False
+    if args.command == "attestor" and args.attestor_command in {"check", "upgrade", "build"}:
+        return False
+    return True
 
 
 def _execute(args: argparse.Namespace, root: Path, parser: argparse.ArgumentParser,
