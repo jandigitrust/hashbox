@@ -18,8 +18,10 @@ provide a common measure of remaining work.
 While this panel is open, a separate read-only, pinned SSH command samples
 builder metrics once immediately and then every 30 seconds. Each sample spans
 one second and shows CPU busy as both a percentage of all builder vCPUs and an
-approximate busy/total vCPU count, I/O wait percentage, used/total RAM from
-`MemAvailable`, and available/total space on the `/gnu/store` filesystem.
+approximate busy/total vCPU count, I/O wait percentage, available/total RAM
+using Linux's `MemAvailable` estimate, and available/total space on the
+`/gnu/store` filesystem. `MemAvailable` includes reclaimable cache, so it is
+not a measurement of process RSS or the peak memory needed by a full build.
 Read and write rates from that filesystem's block-device counters are shown
 when available. The panel marks the age of the most recent sample; a failed
 sample shows `Builder metrics unavailable; retrying` and does not interrupt

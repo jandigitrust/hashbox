@@ -53,7 +53,7 @@ class ReportedPanel(LogPanel):
 
 SAMPLE = {
     "cpu_busy": 78, "cpu_cores": 8, "io_wait": 2, "mem_total": 32 * 1024 ** 3,
-    "mem_used": 12 * 1024 ** 3, "disk_total": 250 * 1024 ** 3,
+    "mem_available": 20 * 1024 ** 3, "disk_total": 250 * 1024 ** 3,
     "disk_free": 140 * 1024 ** 3, "disk_read": 5 * 1024 ** 2,
     "disk_write": 9 * 1024 ** 2,
 }
@@ -88,6 +88,7 @@ class LiveLogTests(unittest.TestCase):
         self.assertAlmostEqual(sampled["cpu_busy"], 100 * 80 / 115)
         self.assertEqual(sampled["cpu_cores"], os.sysconf("SC_NPROCESSORS_ONLN"))
         self.assertAlmostEqual(sampled["io_wait"], 100 * 5 / 115)
+        self.assertEqual(sampled["mem_available"], 16384000 * 1024)
         self.assertEqual(sampled["disk_total"], 256 * 1024 ** 3)
         self.assertEqual(sampled["disk_free"], 128 * 1024 ** 3)
         self.assertEqual(sampled["disk_read"], 200 * 512)
@@ -105,7 +106,7 @@ class LiveLogTests(unittest.TestCase):
                          {"max_output_bytes": 2048, "timeout": 15})
         first, second = snapshot.display()
         self.assertIn("CPU 78% (6.2/8 vCPU busy)", first)
-        self.assertIn("RAM 12.0/32.0 GiB used", first)
+        self.assertIn("RAM 20.0/32.0 GiB available", first)
         self.assertIn("140.0/250.0 GiB free", second)
         self.assertIn("R 5.0 W 9.0 MiB/s", second)
 
