@@ -25,7 +25,7 @@ class LogPanel:
         self.started = time.monotonic()
         self.lines: deque[str] = deque(maxlen=self.rows)
         self.count = 0
-        self.status = "waiting for builder output"
+        self.status = "connecting to builder journal"
         self._rendered = False
         self._last_render = 0.0
         self._lock = threading.Lock()
@@ -51,16 +51,24 @@ class LogPanel:
 
     def append(self, raw: str) -> None:
         """Keep only display-safe text in memory; the caller saves raw output."""
-        if not self.enabled:
-            with self._lock:
-                self.count += 1
-            return
         safe = raw[:8192].rstrip("\r\n").expandtabs(4).encode("ascii", "backslashreplace").decode("ascii")
         safe = "".join(character if character.isprintable() else "?" for character in safe)
         with self._lock:
             self.count += 1
-            self.lines.append(safe)
-            if time.monotonic() - self._last_render >= self.interval:
+            if self.status == "connecting to builder journal":
+                self.status = "receiving build output"
+            kernel_derivation = "linux-libre-hashbox-coco" in safe and safe.endswith(".drv")
+            if kernel_derivation and safe.startswith("successfully built "):
+                self.status = "kernel derivation built"
+            elif kernel_derivation and (safe.startswith("building ") or
+                                        safe.startswith("/gnu/store/")):
+                self.status = "kernel derivation active"
+            elif safe.startswith("HashBox stage guix-image:"):
+                self.status = "Guix image built; finishing VHD"
+            if safe and safe != "The following build is still in progress:" and not (
+                    kernel_derivation and safe.startswith("/gnu/store/")):
+                self.lines.append(safe)
+            if self.enabled and time.monotonic() - self._last_render >= self.interval:
                 self._render()
 
     def set_status(self, value: str) -> None:
@@ -78,8 +86,8 @@ class LogPanel:
 
     def _render(self) -> None:
         elapsed = int(time.monotonic() - self.started)
-        header = f"Builder: {self.status} | {self.count} updates | {elapsed // 60}m {elapsed % 60:02d}s"
-        footer = f"Latest {self.rows} updates; saved stream: builder-live.log"
+        header = f"Builder: {self.status} | {self.count} lines | {elapsed // 60}m {elapsed % 60:02d}s"
+        footer = f"Latest {self.rows} lines; saved stream: builder-live.log"
         contents = [header, *([""] * (self.rows - len(self.lines))), *self.lines, footer]
         previous = f"\x1b[{len(contents)}F" if self._rendered else ""
         width = min(self.width, shutil.get_terminal_size((self.width, 24)).columns)

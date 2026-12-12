@@ -90,6 +90,18 @@ class LiveLogTests(unittest.TestCase):
         self.assertNotIn("\x1b", "".join(view.lines))
         self.assertEqual(view.count, 3)
 
+    def test_kernel_status_does_not_fill_view_with_repeated_guix_messages(self):
+        view = LogPanel(stream=io.StringIO(), enabled=False)
+        for _ in range(3):
+            view.append("The following build is still in progress:\n")
+            view.append("/gnu/store/example-linux-libre-hashbox-coco-6.17.12.drv\n")
+        self.assertEqual(view.status, "kernel derivation active")
+        self.assertFalse(view.lines)
+        self.assertEqual(view.count, 6)
+        view.append("successfully built /gnu/store/example-linux-libre-hashbox-coco-6.17.12.drv\n")
+        self.assertEqual(view.status, "kernel derivation built")
+        self.assertEqual(len(view.lines), 1)
+
     def test_ssh_follows_only_exact_image_unit_with_pinned_host(self):
         remote = object.__new__(RemoteSSH)
         remote.public_ip = "203.0.113.4"

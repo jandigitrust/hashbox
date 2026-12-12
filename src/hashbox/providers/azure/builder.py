@@ -660,6 +660,11 @@ def _ensure_builder_running(root: Path, azure: AzureCLI, record: dict) -> None:
             state.save(root, record)
         _require((record.get("builder_restart") or {}).get("status") != "submitted",
                  "submitted builder start is unconfirmed; inspect status and cleanup")
+        job = record.get("builder_image_job")
+        if job and job.get("status") == "submitted":
+            # The old transient service cannot survive this verified VM stop.
+            # Keep the exact unit identity for bounded recovery after startup.
+            job["deallocated_before_resume"] = True
         record["builder_restart"] = {"status": "submitted", "at": state.utc_now()}
         state.save(root, record)
         _log("Starting the exact retained builder for bounded resume...")
@@ -839,6 +844,24 @@ def _finish_existing_build(root: Path, record: dict, remote: RemoteSSH) -> None:
         _finish_existing_build_impl(root, record, remote)
 
 
+def _restart_stopped_image_job(remote: RemoteSSH, record: dict) -> bool:
+    """Retry only an exact job interrupted by a verified builder deallocation."""
+    job = record.get("builder_image_job") or {}
+    if job.get("status") != "submitted" or job.get("deallocated_before_resume") is not True:
+        return False
+    unit = job.get("unit", "")
+    _require(re.fullmatch(rf"hashbox-image-{record['run_id']}-a[1-3]\.service", unit) is not None,
+             "saved image job unit differs from this run")
+    observed = _image_unit_state(remote, unit)
+    if observed.get("ActiveState") in {"active", "activating"}:
+        return False
+    _require(observed.get("LoadState") == "not-found" or
+             observed.get("ActiveState") in {"inactive", "failed"},
+             "saved image job state is uncertain; refusing a second build")
+    _log(f"Image job {unit} stopped after builder deallocation; retrying on the same Guix store...")
+    return True
+
+
 def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> None:
     """Use a verified VHD, or restart an interrupted build on the same builder."""
     if not record.get("builder_image_job"):
@@ -851,6 +874,15 @@ def _finish_existing_build_impl(root: Path, record: dict, remote: RemoteSSH) -> 
                            "then echo present; else echo absent; fi"], timeout=60)
     if presence == "absent" and checksum == "absent":
         job = record.get("builder_image_job")
+        if job and _restart_stopped_image_job(remote, record):
+            match = re.fullmatch(rf"hashbox-image-{record['run_id']}-a([1-3])\.service",
+                                 job["unit"])
+            _require(match is not None and
+                     int(record.get("builder_resume_build_attempts", 0)) == int(match.group(1)),
+                     "saved image job attempt counter is inconsistent")
+            record.setdefault("builder_image_job_history", []).append(dict(job))
+            record["builder_image_job"] = None
+            job = None
         if job is None:
             attempts = int(record.get("builder_resume_build_attempts", 0))
             _require(attempts < 3, "interrupted Guix build reached the bounded restart limit")

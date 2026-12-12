@@ -9,7 +9,7 @@ command -v guix >/dev/null 2>&1 || {
 }
 started=$(date +%s)
 "$project_dir/backends/guix/guix.sh" system image --system=x86_64-linux \
-  --max-jobs=2 --cores=0 \
+  --max-jobs=2 --cores=0 --verbosity=3 \
   -L "$project_dir/backends/guix/modules" \
   "$project_dir/backends/guix/images/azure-gen2.scm"
 printf "HashBox stage guix-image: %s seconds\n" "$(( $(date +%s) - started ))" >&2
