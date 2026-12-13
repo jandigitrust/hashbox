@@ -18,7 +18,10 @@ from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile, load_azure_profile
 from .cli import AzureCLI, power_codes
 from .errors import DemoError, _log, _require
-from .resources import _deployment, _group_readback
+from .resources import _deployment, _deployment_parameters_match, _group_readback
+
+
+_CVM_REDACTED_PARAMETERS = frozenset({"sshPublicKey", "customData"})
 
 
 def _guest_host_key(azure: AzureCLI, group: str, vm: str, ip: str, output: Path) -> None:
@@ -194,7 +197,7 @@ def _deploy_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
                            "infra/providers/azure/deployment/cvm.arm.json",
                            _cvm_parameters(profile, record, vm),
                            pre_phases={"complete" if vm_name is not None else "cvm-group-created"},
-                           timeout=3600)
+                           timeout=3600, redacted_parameters=_CVM_REDACTED_PARAMETERS)
     _finish_cvm_deployment(root, profile, azure, record, vm, instance, response)
 
 
@@ -233,7 +236,8 @@ def _resume_cvm(root: Path, profile: AzureProfile, azure: AzureCLI, record: dict
                           record["groups"]["cvm"]["name"], "--name",
                           f"hbx-{label}-{record['run_id']}", timeout=120)
     properties = response.get("properties") or {}
-    _require(properties.get("parameters") == saved and
+    _require(_deployment_parameters_match(properties.get("parameters"), saved,
+                                          redacted=_CVM_REDACTED_PARAMETERS) and
              properties.get("provisioningState") == "Succeeded",
              "CVM deployment is not yet succeeded; inspect before resuming")
     if pending is not None:
