@@ -14,7 +14,7 @@ from hashbox.operation import state
 from hashbox.project.config import AzureProfile
 from .builder import _workdir
 from . import builder_claim
-from .cli import AzureCLI, AzureError
+from .cli import AzureCLI, AzureError, scoped_role_assignments
 from .errors import DemoError, _log, _require
 from .resources import _deployment, _json_file
 
@@ -85,9 +85,7 @@ def _grant_builder_blob(root: Path, azure: AzureCLI, record: dict) -> None:
     builder_claim.assert_held(azure, record)
     storage_id = record["resources"]["storage_account_id"]
     principal = record["resources"]["builder_principal_id"]
-    existing = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
-                          "--assignee-object-id", principal,
-                          "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+    existing = scoped_role_assignments(azure, storage_id, principal)
     _require(isinstance(existing, list) and not any(
         item.get("scope", "").casefold() == storage_id.casefold() and
         item.get("principalId", "").casefold() == principal.casefold() and
@@ -127,10 +125,7 @@ def _recover_builder_blob_role(root: Path, azure: AzureCLI, record: dict) -> Non
     _require(isinstance(saved, str) and saved.casefold().startswith(
              (storage_id + "/providers/Microsoft.Authorization/roleAssignments/").casefold()),
              "builder Blob grant has no pre-recorded assignment identity")
-    assignments = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
-                             "--assignee-object-id", principal,
-                             "--fill-principal-name", "false",
-                             "--fill-role-definition-name", "false")
+    assignments = scoped_role_assignments(azure, storage_id, principal)
     _require(isinstance(assignments, list), "Blob role assignment readback is invalid")
     matches = [item for item in assignments if
                item.get("id", "").casefold() == saved.casefold() and

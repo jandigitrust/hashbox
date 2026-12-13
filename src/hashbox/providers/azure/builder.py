@@ -24,7 +24,7 @@ from hashbox.build.signing import certificate_identity, sign
 from hashbox.operation import state, timing
 from hashbox.project.config import AzureProfile, ConfigError
 from hashbox.project.setup import current_ssh_source
-from .cli import AzureCLI, power_codes
+from .cli import AzureCLI, power_codes, scoped_role_assignments
 from . import builder_claim
 from .errors import DemoError, _log, _require
 from .resources import _group_readback
@@ -406,9 +406,7 @@ def _retire_builder(root: Path, azure: AzureCLI, record: dict, *, delete_builder
         storage_id = record["resources"]["storage_account_id"]
         principal = record["resources"]["builder_principal_id"]
         def matching_roles() -> list[dict]:
-            roles = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
-                               "--assignee-object-id", principal,
-                               "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+            roles = scoped_role_assignments(azure, storage_id, principal)
             _require(isinstance(roles, list), "builder Blob role readback is invalid")
             exact = [item for item in roles if item.get("id", "").casefold() == assignment.casefold() and
                      item.get("scope", "").casefold() == storage_id.casefold() and
@@ -531,9 +529,7 @@ def _revoke_failed_blob_role(root: Path, azure: AzureCLI, record: dict) -> None:
              "builder Blob role storage ownership differs")
 
     def exact_assignment() -> list[dict]:
-        listed = azure.json("role", "assignment", "list", "--all", "--scope", storage_id,
-                            "--assignee-object-id", principal,
-                            "--fill-principal-name", "false", "--fill-role-definition-name", "false")
+        listed = scoped_role_assignments(azure, storage_id, principal)
         _require(isinstance(listed, list), "builder Blob role readback is invalid")
         return [item for item in listed if
                 item.get("id", "").casefold() == assignment.casefold() and

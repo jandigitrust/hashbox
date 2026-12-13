@@ -18,6 +18,16 @@ def power_codes(view: dict) -> set[str]:
     return {item.get("code", "") for item in details.get("statuses", [])}
 
 
+def scoped_role_assignments(azure: AzureCLI, scope: str, principal: str) -> Any:
+    """Read direct assignments at one resource scope without a subscription-wide scan."""
+    # Azure CLI rejects --all with --scope. Callers verify the exact assignment
+    # ID, scope, principal and role definition in the returned objects.
+    return azure.json("role", "assignment", "list", "--scope", scope,
+                      "--assignee-object-id", principal,
+                      "--fill-principal-name", "false",
+                      "--fill-role-definition-name", "false")
+
+
 class AzureCLI:
     def __init__(self, subscription_id: str) -> None:
         self.subscription_id = subscription_id
