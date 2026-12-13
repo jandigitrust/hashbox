@@ -38,6 +38,8 @@ class ReadOnlyAzure:
     def json(self, *arguments, **_):
         self.reads.append(arguments)
         if arguments[:3] == ("role", "assignment", "list"):
+            if "--all" in arguments and "--scope" in arguments:
+                raise AzureError("group or scope are not required when --all is used")
             return copy.deepcopy(self.data.get("roles", []))
         key = {("vm", "show"): "vm", ("network", "public-ip"): "pip",
                ("vm", "get-instance-view"): "view"}[arguments[:2]]
@@ -598,10 +600,14 @@ class BuilderReuseTests(unittest.TestCase):
                           f"hbx-demo-{record['run_id']}-image-rg/providers/Microsoft.Storage/"
                           f"storageAccounts/hbxd{record['run_id']}")
             record["resources"]["storage_account_id"] = storage_id
-            state.save(root, record)
+            state.advance(root, record, "staging-created")
             azure.lose_role_reply = True
             with self.assertRaisesRegex(AzureError, "lost role assignment reply"):
                 gallery._grant_builder_blob(root, azure, record)
+            scoped_reads = [args for args in azure.reads if
+                            args[:3] == ("role", "assignment", "list") and "--scope" in args]
+            self.assertTrue(scoped_reads)
+            self.assertTrue(all("--all" not in args for args in scoped_reads))
             saved = state.load(root, record["run_id"])
             assignment = saved["resources"]["blob_role_assignment_id"]
             self.assertEqual(saved["phase"], "blob-role-create-submitted")
