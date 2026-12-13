@@ -16,7 +16,7 @@ from .builder import _workdir
 from . import builder_claim
 from .cli import AzureCLI, AzureError, scoped_role_assignments
 from .errors import DemoError, _log, _require
-from .resources import _deployment, _json_file
+from .resources import _deployment, _deployment_parameters_match, _json_file
 
 
 def _staging(root: Path, azure: AzureCLI, record: dict) -> None:
@@ -75,7 +75,7 @@ def _recover_staging(root: Path, azure: AzureCLI, record: dict) -> None:
     response = azure.json("deployment", "group", "show", "--resource-group",
                           record["groups"]["image"]["name"], "--name",
                           f"hbx-staging-{record['run_id']}")
-    _require((response.get("properties") or {}).get("parameters") == saved,
+    _require(_deployment_parameters_match((response.get("properties") or {}).get("parameters"), saved),
              "Azure staging deployment parameters differ from the saved request")
     _staging_readback(root, azure, record, response,
                       checkpoint=record["phase"] in {"staging-submitted", "staging-created"})
@@ -257,7 +257,7 @@ def _read_image_deployment(root: Path, azure: AzureCLI, record: dict,
                           record["groups"]["image"]["name"], "--name",
                           f"hbx-{label}-{record['run_id']}")
     properties = response.get("properties") or {}
-    _require(properties.get("parameters") == saved and
+    _require(_deployment_parameters_match(properties.get("parameters"), saved) and
              properties.get("provisioningState") == "Succeeded",
              f"submitted {label} ARM deployment has not succeeded")
 

@@ -12,6 +12,36 @@ from .cli import AzureCLI
 from .errors import _require
 
 
+def _deployment_parameters_match(observed: object, saved: dict,
+                                 *, redacted: frozenset[str] = frozenset()) -> bool:
+    """Compare ARM readback with a saved request, including Azure's type metadata.
+
+    Azure adds ``type`` to each returned parameter. SecureString values are
+    omitted on GET, so callers must name those parameters explicitly and
+    verify their effects through the deployed resource readback.
+    """
+    if not isinstance(observed, dict) or observed.keys() != saved.keys():
+        return False
+    types = {str: "string", dict: "object", list: "array", bool: "bool", int: "int"}
+    for name, requested in saved.items():
+        returned = observed[name]
+        if not isinstance(requested, dict) or requested.keys() != {"value"} or not isinstance(returned, dict):
+            return False
+        kind = "securestring" if name in redacted else types.get(type(requested["value"]))
+        if kind is None or set(returned) - {"type", "value"}:
+            return False
+        returned_type = returned.get("type")
+        if returned_type is not None and (not isinstance(returned_type, str) or
+                                          returned_type.casefold() != kind):
+            return False
+        if name in redacted and returned.get("value") is None:
+            if returned_type is None:
+                return False
+        elif returned.get("value") != requested["value"]:
+            return False
+    return True
+
+
 def _json_file(path: Path, value: dict) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -40,7 +70,8 @@ def _group_readback(azure: AzureCLI, record: dict, role: str) -> dict:
 
 def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str,
                 template: str, parameters: dict, *, pre_phases: set[str],
-                timeout: int = 1800) -> dict:
+                timeout: int = 1800,
+                redacted_parameters: frozenset[str] = frozenset()) -> dict:
     directory = state.run_path(root, record["run_id"])
     params_path = directory / f"{label}.parameters.json"
     request = {
@@ -63,7 +94,8 @@ def _deployment(root: Path, azure: AzureCLI, record: dict, role: str, label: str
                                   "--name", name, timeout=120)
             properties = response.get("properties") if isinstance(response, dict) else None
             _require(isinstance(properties, dict) and
-                     properties.get("parameters") == request["parameters"] and
+                     _deployment_parameters_match(properties.get("parameters"), request["parameters"],
+                                                  redacted=redacted_parameters) and
                      properties.get("provisioningState") == "Succeeded",
                      f"saved {label} ARM deployment has not succeeded with these parameters")
             return response

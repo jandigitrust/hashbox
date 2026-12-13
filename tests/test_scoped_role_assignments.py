@@ -67,6 +67,10 @@ class ScopedRoleAssignmentTests(unittest.TestCase):
             parameters = {"storageAccountName": {"value": account},
                           "location": {"value": record["location"]},
                           "resourceTags": {"value": tags}}
+            azure_parameters = {
+                name: {"type": "Object" if name == "resourceTags" else "String", **value}
+                for name, value in parameters.items()
+            }
             (state.run_path(root, run_id) / "staging.parameters.json").write_text(
                 json.dumps({"parameters": parameters}))
             state.advance(root, record, "staging-created")
@@ -77,7 +81,7 @@ class ScopedRoleAssignmentTests(unittest.TestCase):
                     reads.append(arguments[:3])
                     if arguments[:3] == ("deployment", "group", "show"):
                         return {"properties": {"provisioningState": "Succeeded",
-                                               "parameters": parameters,
+                                               "parameters": azure_parameters,
                                                "outputs": {"storageAccountId": {"value": storage_id},
                                                            "blobEndpoint": {
                                                                "value": f"https://{account}.blob.core.windows.net/"}}}}

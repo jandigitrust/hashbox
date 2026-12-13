@@ -17,9 +17,9 @@ from hashbox.source.attestor import advise as advise_attestor
 from .admission import _account_preflight, _retail_vm_hourly
 from .arm_templates import verify as verify_arm_templates
 from .cli import AzureCLI
-from .cvm import _deallocate_failed_cvm, _deploy_cvm
+from .cvm import _CVM_REDACTED_PARAMETERS, _deallocate_failed_cvm, _deploy_cvm
 from .errors import DemoError, _log, _require
-from .resources import _group_readback
+from .resources import _deployment_parameters_match, _group_readback
 
 
 def _known(record: dict) -> dict:
@@ -311,7 +311,8 @@ def delete_instance(root: Path, run_id: str, name: str) -> None:
             deployment = azure.json("deployment", "group", "show", "--resource-group",
                                     group, "--name", f"hbx-{label}-{run_id}", timeout=120)
             properties = deployment.get("properties") or {}
-            _require(properties.get("parameters") == saved and
+            _require(_deployment_parameters_match(properties.get("parameters"), saved,
+                                                  redacted=_CVM_REDACTED_PARAMETERS) and
                      properties.get("provisioningState") == "Succeeded",
                      "submitted instance deployment is still uncertain; resume it before deletion")
         inventory = _inventory(azure, group)
